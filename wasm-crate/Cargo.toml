@@ -23,8 +23,8 @@ serde_json = { version = "1", features = ["float_roundtrip"] }
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
 
-# Reused unmodified upstream crates from pinned finnmckenty/NTSCRT + Vendor submodules.
-ntsc-rs = { path = "../upstream/NTSCRT/Vendor/ntsc-rs/crates/ntscrs", default-features = false, features = ["std"] }
+# Drop rayon/num_cpus on wasm32-unknown-unknown (Vendor/ntsc-rs at this pin has features: default, rayon).
+ntsc-rs = { path = "../upstream/NTSCRT/Vendor/ntsc-rs/crates/ntscrs", default-features = false }
 ntscrt-codec = { path = "../upstream/NTSCRT/port/codec" }
 ntscrt-web-engine = { path = "../upstream/web-engine" }
 

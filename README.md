@@ -68,7 +68,7 @@ git push -u origin main
 1. `bind_group_layouts: &[&layout]` -> `bind_group_layouts: &[Some(&layout)]` for `wgpu 30`.
 2. `#[cfg(not(target_arch = "wasm32"))]` guard around `std::thread::spawn` in `start_rerun` (`background` is always `false` in the browser so glitch runs synchronously).
 
-`ntsc-rs` is built with `default-features = false, features = ["std"]` to drop `rayon-core`/`num_cpus`, and `ntscrt-codec` runs automatically on Rayon's single-threaded `wasm32-unknown-unknown` fallback.
+`ntsc-rs` is built with `default-features = false` to drop `rayon-core`/`num_cpus`, and `ntscrt-codec` runs automatically on Rayon's single-threaded `wasm32-unknown-unknown` fallback.
 
 ---
 

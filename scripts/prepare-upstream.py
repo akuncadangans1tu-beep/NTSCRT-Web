@@ -142,8 +142,8 @@ description = "Thin wasm32-compatible wrapper around unmodified finnmckenty/NTSC
 anyhow = "1"
 bytemuck = { version = "1", features = ["derive"] }
 libm = "0.2"
-# Drop rayon/num_cpus on wasm32-unknown-unknown; ntsc-rs runs cleanly with std only.
-ntsc-rs = { path = "../NTSCRT/Vendor/ntsc-rs/crates/ntscrs", default-features = false, features = ["std"] }
+# Drop rayon/num_cpus on wasm32-unknown-unknown (Vendor/ntsc-rs at this pin has features: default, rayon).
+ntsc-rs = { path = "../NTSCRT/Vendor/ntsc-rs/crates/ntscrs", default-features = false }
 ntscrt-codec = { path = "../NTSCRT/port/codec" }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 wgpu = { version = "30", default-features = false, features = ["wgsl"] }
