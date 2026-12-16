@@ -1,0 +1,52 @@
+[package]
+name = "ntscrt-web"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+description = "Stage 1 WebAssembly + WebGPU port of the full finnmckenty/NTSCRT still-image pipeline"
+
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+anyhow = "1"
+bytemuck = { version = "1", features = ["derive"] }
+console_error_panic_hook = "0.1"
+futures-channel = "0.3"
+js-sys = "0.3"
+rmp-serde = "1.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+
+# Reused unmodified upstream crates from pinned finnmckenty/NTSCRT + Vendor submodules.
+ntsc-rs = { path = "../upstream/NTSCRT/Vendor/ntsc-rs/crates/ntscrs", default-features = false, features = ["std"] }
+ntscrt-codec = { path = "../upstream/NTSCRT/port/codec" }
+ntscrt-web-engine = { path = "../upstream/web-engine" }
+
+# Prepacked WGSL preset runtime from librashader v0.12.1 (no C++ glslang/SPIRV-Cross on wasm32).
+librashader-common = { path = "../upstream/librashader/librashader-common", features = ["wgpu"] }
+librashader-pack = { path = "../upstream/librashader/librashader-pack", default-features = false, features = ["serde"] }
+librashader-runtime = { path = "../upstream/librashader/librashader-runtime" }
+librashader-runtime-wgpu = { path = "../upstream/librashader/librashader-runtime-wgpu", default-features = false, features = ["wgsl_preset_pack", "wgpu_webgpu"] }
+
+wgpu = { version = "30", default-features = false, features = ["wgsl", "webgpu"] }
+
+[dependencies.web-sys]
+version = "0.3"
+features = [
+    "Document",
+    "Element",
+    "HtmlCanvasElement",
+    "Window",
+    "console",
+]
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1

@@ -1,0 +1,111 @@
+name: Build & Deploy NTSCRT Web (WASM + WebGPU)
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      strict_shaders:
+        description: "Fail build if any of the 7 CRT shader packs fails WGSL conversion"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Fetch pinned NTSCRT + librashader sources
+        run: python3 scripts/prepare-upstream.py
+
+      - name: Bundle official NTSCRT presets & license notices
+        run: python3 scripts/bundle-presets.py
+
+      - name: Install Rust toolchain (wasm32-unknown-unknown)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Cargo & target artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            upstream/librashader
+            wasm-crate -> wasm-crate/target
+
+      - name: Pack real CRT shaders (.slangp -> .wgsl.slangpkg)
+        run: |
+          chmod +x scripts/pack-shaders.sh
+          if [[ "${{ inputs.strict_shaders }}" == "true" ]]; then
+            ./scripts/pack-shaders.sh --strict
+          else
+            ./scripts/pack-shaders.sh
+          fi
+
+      - name: Build ntscrt-web WASM module
+        run: |
+          cargo build --manifest-path wasm-crate/Cargo.toml \
+            --target wasm32-unknown-unknown --release
+
+      - name: Install wasm-bindgen-cli matching Cargo.lock
+        run: |
+          LOCK_VER="$(python3 - <<'PY'
+          import tomllib
+          from pathlib import Path
+          data = tomllib.loads(Path("wasm-crate/Cargo.lock").read_text())
+          for pkg in data["package"]:
+              if pkg["name"] == "wasm-bindgen":
+                  print(pkg["version"])
+                  break
+          PY
+          )"
+          CUR_VER="$(wasm-bindgen --version 2>/dev/null | awk '{print $2}' || true)"
+          echo "Cargo.lock wasm-bindgen=$LOCK_VER, installed=$CUR_VER"
+          if [[ "$CUR_VER" != "$LOCK_VER" ]]; then
+            cargo install --locked wasm-bindgen-cli --version "$LOCK_VER"
+          fi
+
+      - name: Generate JS bindings in site/pkg
+        run: |
+          rm -rf site/pkg
+          mkdir -p site/pkg
+          wasm-bindgen \
+            --target web \
+            --no-typescript \
+            --out-dir site/pkg \
+            wasm-crate/target/wasm32-unknown-unknown/release/ntscrt_web.wasm
+          ls -lh site/pkg site/assets/shaders
+
+      - name: Upload GitHub Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

@@ -1,0 +1,152 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="color-scheme" content="dark" />
+  <title>NTSCRT Web — Full Pipeline (WebAssembly + WebGPU)</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true"></span>
+        <span class="brand-title">NTSCRT</span>
+        <span class="brand-badge">WEBGPU · WASM</span>
+        <span class="brand-sub">Stage 1 · Still Images</span>
+      </div>
+
+      <div class="topbar-actions">
+        <label class="btn" for="file-input">Open Image</label>
+        <input id="file-input" type="file" accept="image/png,image/jpeg,image/webp" hidden />
+        <button id="btn-pattern" class="btn btn-ghost" type="button" title="Cycle built-in SMPTE / color ramp calibration patterns">Test Pattern</button>
+        <button id="btn-compare" class="btn btn-ghost" type="button" aria-pressed="false" title="Toggle interactive Original / Processed split">Compare</button>
+        <div class="export-group">
+          <select id="export-scale" class="select-compact" aria-label="Export max width">
+            <option value="0">Native Render</option>
+            <option value="1920" selected>Max 1920px</option>
+            <option value="1280">Max 1280px</option>
+          </select>
+          <button id="btn-export" class="btn btn-accent" type="button">Export PNG</button>
+        </div>
+        <button id="btn-info" class="btn btn-ghost btn-icon" type="button" title="Adapter diagnostics, upstream commit, and licenses">Info</button>
+      </div>
+    </header>
+
+    <main class="workspace">
+      <section class="monitor-pane" id="drop-zone" aria-label="Preview monitor">
+        <div class="banner banner-error" id="error-banner" hidden>
+          <strong id="error-title">Error</strong>
+          <span id="error-message"></span>
+        </div>
+
+        <div class="banner banner-info" id="notice-banner" hidden>
+          <span id="notice-message"></span>
+          <button id="notice-dismiss" class="btn-tiny" type="button">Dismiss</button>
+        </div>
+
+        <div class="canvas-stage" id="canvas-stage">
+          <canvas id="ntscrt-canvas" width="960" height="720"></canvas>
+          <div id="compare-line" class="compare-line" hidden>
+            <div class="compare-handle" title="Drag to compare original vs processed"></div>
+            <span class="compare-label compare-label-left">Original</span>
+            <span class="compare-label compare-label-right">NTSCRT</span>
+          </div>
+          <div id="drop-overlay" class="drop-overlay" hidden>
+            <div class="drop-card">Drop PNG, JPEG, or WebP image</div>
+          </div>
+          <div id="loading-overlay" class="loading-overlay">
+            <div class="loading-card">
+              <div class="spinner" aria-hidden="true"></div>
+              <div id="loading-text">Initializing NTSCRT WebAssembly &amp; WebGPU...</div>
+              <div class="loading-sub">Compiles real upstream WGSL compute shaders (downscale, VCR, TV receiver) &amp; librashader CRT runtime.</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="monitor-footer">
+          <div class="pipeline-strip" id="pipeline-strip" aria-label="Active pipeline stages"></div>
+          <div class="telemetry">
+            <label class="frame-control" title="Frame / deterministic noise seed used by NTSC, VCR, Glitch, and Digital stages">
+              <span>Frame</span>
+              <input id="frame-input" type="number" min="0" max="99999" step="1" value="0" />
+            </label>
+            <span id="stat-dims" class="mono">—</span>
+            <span id="stat-perf" class="mono">—</span>
+            <button id="btn-reset-look" class="btn-tiny" type="button">Reset</button>
+          </div>
+        </div>
+      </section>
+
+      <aside class="inspector" aria-label="Pipeline controls">
+        <div class="inspector-top">
+          <div class="preset-bar">
+            <input id="preset-search" type="search" placeholder="Search 51 official presets..." aria-label="Search presets" />
+            <select id="preset-category" aria-label="Preset category">
+              <option value="all">All</option>
+              <option value="Looks">Looks</option>
+              <option value="Screen Loop">Screen Loop</option>
+            </select>
+          </div>
+          <div id="preset-list" class="preset-list" role="listbox" aria-label="Official NTSCRT presets"></div>
+          <div id="active-preset-meta" class="preset-meta" hidden></div>
+        </div>
+
+        <nav class="stage-tabs" id="stage-tabs" role="tablist" aria-label="Pipeline stages">
+          <button class="tab-btn active" data-tab="crop" role="tab" aria-selected="true" type="button"><span class="dot"></span>Crop</button>
+          <button class="tab-btn" data-tab="digital" role="tab" aria-selected="false" type="button"><span class="dot"></span>Digital</button>
+          <button class="tab-btn" data-tab="ntsc" role="tab" aria-selected="false" type="button"><span class="dot"></span>NTSC</button>
+          <button class="tab-btn" data-tab="downscale" role="tab" aria-selected="false" type="button"><span class="dot"></span>Scale</button>
+          <button class="tab-btn" data-tab="vcr" role="tab" aria-selected="false" type="button"><span class="dot"></span>VCR</button>
+          <button class="tab-btn" data-tab="glitch" role="tab" aria-selected="false" type="button"><span class="dot"></span>Glitch</button>
+          <button class="tab-btn" data-tab="shader" role="tab" aria-selected="false" type="button"><span class="dot"></span>CRT</button>
+        </nav>
+
+        <div class="inspector-body" id="inspector-body">
+          <div class="panel-placeholder">Waiting for WASM metadata...</div>
+        </div>
+      </aside>
+    </main>
+  </div>
+
+  <dialog id="info-dialog" class="modal">
+    <div class="modal-head">
+      <h2>NTSCRT Web — Runtime &amp; Third-Party Notices</h2>
+      <button id="btn-info-close" class="btn btn-ghost btn-tiny" type="button">Close</button>
+    </div>
+    <div class="modal-body">
+      <p>
+        This app runs the real <code>finnmckenty/NTSCRT</code> pipeline in your browser via Rust/WebAssembly and WebGPU:
+        <code>Crop</code> → <code>Digital Video (DCT / Video 1 codec)</code> → <code>NTSC (ntsc-rs)</code> →
+        <code>Downscale (downscale.wgsl)</code> → <code>VCR (vcr.wgsl)</code> →
+        <code>Glitch / TV Receiver (glitch.wgsl)</code> → <code>CRT Shaders (librashader-runtime-wgpu)</code>.
+        Everything executes locally on your GPU; images never leave your device.
+      </p>
+      <div class="diag-grid" id="diag-grid"></div>
+      <h3>Stage 1 Scope Notes</h3>
+      <ul class="notes-list">
+        <li>Supports PNG, JPEG, and WebP still images with lossless PNG export.</li>
+        <li>Video import, WebCodecs export, timeline keyframes, and the multi-frame Screen Loop (Howlaround) feedback pass are deferred to Stage 2.</li>
+        <li>Presets inside <code>Screen Loop/</code> still apply their Downscale, NTSC, VCR, Glitch, and CRT shader settings cleanly.</li>
+      </ul>
+      <h3>Licenses &amp; Upstream Credits</h3>
+      <ul class="notes-list">
+        <li><strong>finnmckenty/NTSCRT</strong> (pinned SHA <code id="info-sha">252d2c93...</code>) — MIT License.</li>
+        <li><strong>ntsc-rs</strong> (valadaptive/ntsc-rs) — MIT / ISC / Apache-2.0.</li>
+        <li><strong>librashader v0.12.1</strong> (SnowflakePowered/librashader) — MPL-2.0 / GPL-3.0-only.</li>
+        <li><strong>libretro/slang-shaders</strong> — per-shader licenses (including GPL-2.0+ for <code>crt-royale</code>, GPL for <code>crt-aperture</code> &amp; <code>crt-easymode</code>, MIT for <code>crt-hyllian</code>, public domain for <code>crtsim</code>).</li>
+      </ul>
+      <div class="license-links">
+        <a href="assets/licenses/THIRD_PARTY_NOTICES.md" target="_blank" rel="noreferrer">THIRD_PARTY_NOTICES.md</a>
+        <a href="assets/licenses/MIT.txt" target="_blank" rel="noreferrer">MIT</a>
+        <a href="assets/licenses/MPL-2.0.txt" target="_blank" rel="noreferrer">MPL-2.0</a>
+        <a href="assets/licenses/GPL-2.0.txt" target="_blank" rel="noreferrer">GPL-2.0</a>
+        <a href="assets/licenses/GPL-3.0.txt" target="_blank" rel="noreferrer">GPL-3.0</a>
+      </div>
+    </div>
+  </dialog>
+
+  <script type="module" src="app.js"></script>
+</body>
+</html>

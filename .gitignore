@@ -1,0 +1,12 @@
+# Cloned upstream checkouts & generated build artifacts (created by CI / scripts)
+upstream/
+wasm-crate/target/
+wasm-crate/Cargo.lock
+site/pkg/
+site/assets/shaders/*.wgsl.slangpkg
+site/assets/shaders/*.log
+site/assets/shaders/manifest.json
+site/assets/presets/
+site/assets/licenses/
+__pycache__/
+.DS_Store
