@@ -34,33 +34,33 @@ const state = {
   exporting: false,
   sessionPoisoned: false,
   currentStep: "init",
-  failedStep: null,
-  lastRustError: null,
+  poisonStep: null,
+  poisonCause: null,
+  lastConsolePanic: null,
+  stepLog: [],
   config: null,
   adapterInfo: null,
 };
 
-// Capture the first Rust panic / WebGL2 / unhandled error so the UI banner can
-// show the real root cause instead of a later `recursive use of an object` error.
+// Capture Rust panic / WebGL2 / unhandled errors into `lastConsolePanic` so the
+// UI banner shows the exact panic belonging to the step that actually trapped
+// (never masked by an earlier non-fatal error like `sim`'s PassFeedback0_).
 const _origConsoleError = console.error.bind(console);
 console.error = (...args) => {
   const joined = args.map((a) => (a instanceof Error ? a.stack || a.message : String(a))).join(" ");
-  if (
-    !state.lastRustError &&
-    /panicked|unreachable|out of bounds|wgpu|webgl|ntscrt-web|validation|invalid/i.test(joined)
-  ) {
-    state.lastRustError = joined.slice(0, 600);
+  if (/panicked|unreachable|out of bounds|wgpu|webgl|ntscrt-web|validation|invalid/i.test(joined)) {
+    state.lastConsolePanic = joined.slice(0, 600);
   }
   _origConsoleError(...args);
 };
 window.addEventListener("error", (ev) => {
-  if (!state.lastRustError && ev.message) {
-    state.lastRustError = String(ev.message).slice(0, 600);
+  if (!state.lastConsolePanic && ev.message) {
+    state.lastConsolePanic = String(ev.message).slice(0, 600);
   }
 });
 window.addEventListener("unhandledrejection", (ev) => {
-  if (!state.lastRustError && ev.reason) {
-    state.lastRustError = String(ev.reason).slice(0, 600);
+  if (!state.lastConsolePanic && ev.reason) {
+    state.lastConsolePanic = String(ev.reason).slice(0, 600);
   }
 });
 
@@ -70,21 +70,33 @@ function isWasmPoisonError(err) {
 }
 
 function recordSessionFailure(step, err) {
-  const msg = String(err || "");
-  if (!state.failedStep) state.failedStep = step;
-  if (!state.lastRustError && !/recursive use of an object/i.test(msg)) {
-    state.lastRustError = msg.slice(0, 600);
-  }
-  if (isWasmPoisonError(err)) {
+  const msg = String(err || "").slice(0, 260);
+  const poisoned = isWasmPoisonError(err);
+  state.stepLog.push(`${step} [${poisoned ? "PANIC" : "err"}]: ${msg}`);
+  if (state.stepLog.length > 6) state.stepLog.shift();
+
+  if (poisoned) {
     state.sessionPoisoned = true;
+    // Lock onto the FIRST fatal WASM trap (preferring console_error_panic_hook details).
+    if (!state.poisonStep) state.poisonStep = step;
+    if (!state.poisonCause) {
+      if (state.lastConsolePanic) {
+        state.poisonCause = state.lastConsolePanic;
+      } else if (!/recursive use of an object/i.test(msg)) {
+        state.poisonCause = String(err || "").slice(0, 600);
+      } else {
+        state.poisonCause = String(err || "").slice(0, 600);
+      }
+    }
   }
 }
 
 function formatPoisonBanner(fallbackMsg) {
-  const where = state.failedStep ? `Failed during: ${state.failedStep}. ` : "";
-  const cause = state.lastRustError || fallbackMsg;
+  const where = state.poisonStep ? `Fatal step: ${state.poisonStep}. ` : "";
+  const cause = state.poisonCause || state.lastConsolePanic || fallbackMsg;
+  const trail = state.stepLog.length > 1 ? ` | History: ${state.stepLog.join(" -> ")}` : "";
   const safeUrl = `${location.pathname}?nocrt=1`;
-  return `${where}${cause} — Refresh the page to reset WASM (or open ${safeUrl} to boot with CRT off and test Crop/Digital/NTSC/Downscale/VCR/Glitch).`;
+  return `${where}${cause}${trail} — Refresh to reset WASM (or open ${safeUrl} to boot with CRT off).`;
 }
 
 function makeDefaultConfig(meta) {
@@ -257,22 +269,24 @@ function pickInitialShader() {
   const qp = new URLSearchParams(location.search);
   const forced = qp.get("shader");
   if (forced && ok.includes(forced)) return forced;
+  // On WebGL2 compat mode, start with single-pass shaders (no feedback/LUT/sRGB).
+  // `sim` currently hits librashader-v0.12.1's `PassFeedback0_` WGSL reflect bug.
   if (state.adapterInfo?.mode === "webgl2-compat") {
-    for (const id of ["sim", "easymode", "aperture", "hyllian", "glow_gauss", "glow_lanczos", "royale"]) {
+    for (const id of ["easymode", "aperture", "hyllian", "glow_gauss", "glow_lanczos", "royale"]) {
       if (ok.includes(id)) return id;
     }
   }
   if (ok.includes("royale")) return "royale";
   if (ok.includes("easymode")) return "easymode";
-  return ok[0] || null;
+  return ok.find((id) => id !== "sim") || ok[0] || null;
 }
 
 function pickShaderFallbackOrder(excludeId) {
   const ok = availableShaderIds();
-  const preferred = ["sim", "easymode", "aperture", "hyllian", "glow_gauss", "glow_lanczos", "royale"];
+  const preferred = ["easymode", "aperture", "hyllian", "glow_gauss", "glow_lanczos", "royale"];
   const ordered = [
     ...preferred.filter((id) => ok.includes(id)),
-    ...ok.filter((id) => !preferred.includes(id)),
+    ...ok.filter((id) => id !== "sim" && !preferred.includes(id)),
   ];
   return ordered.filter((id) => id !== excludeId);
 }
@@ -309,6 +323,7 @@ async function ensureShaderLoaded(id, opts = {}) {
       return false;
     }
     state.currentStep = `load_shader_pack(${id})`;
+    state.lastConsolePanic = null;
     const metaJson = state.session.load_shader_pack(id, bytes);
     state.shaderParamsMeta[id] = JSON.parse(metaJson);
     state.loadingShader = null;
