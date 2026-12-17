@@ -13,6 +13,7 @@ import {
   Muxer as Mp4Muxer,
 } from "./vendor/mp4-muxer.mjs";
 import { GIFEncoder, applyPalette, quantize } from "./vendor/gifenc.mjs";
+import { applyEval } from "./timeline.js";
 
 export function formatTime(seconds) {
   const s = Math.max(0, Number.isFinite(seconds) ? seconds : 0);
@@ -328,6 +329,7 @@ export async function exportVideoOffline({
   previewMaxEdge,
   keepAudio,
   renderConfigBase,
+  configAt,
   session,
   onProgress,
   signal,
@@ -377,15 +379,19 @@ export async function exportVideoOffline({
       if (!srcFrame) throw new Error(`Failed reading frame ${i + 1} from video.`);
 
       session.set_source_rgba(srcFrame.width, srcFrame.height, srcFrame.rgba);
-      const frameCfg = {
-        ...renderConfigBase,
-        frame: Math.round(t * fps),
-        compare_split: -1,
-        glitch: {
-          ...renderConfigBase.glitch,
-          time: t,
+      const normT = totalFrames > 1 ? i / (totalFrames - 1) : 0;
+      const frameCfg = applyEval(
+        {
+          ...renderConfigBase,
+          frame: Math.round(t * fps),
+          compare_split: -1,
+          glitch: {
+            ...renderConfigBase.glitch,
+            time: t,
+          },
         },
-      };
+        configAt ? configAt(normT) : null,
+      );
       const out = await session.export_rgba(JSON.stringify(frameCfg), maxWidth);
 
       // Lazily configure muxer + encoder from the real first processed frame size (even dims required).
@@ -588,6 +594,7 @@ export async function exportGifOffline({
   maxWidth,
   previewMaxEdge,
   renderConfigBase,
+  configAt,
   session,
   onProgress,
   signal,
@@ -617,15 +624,19 @@ export async function exportGifOffline({
       if (!srcFrame) throw new Error(`Failed reading frame ${i + 1} from video.`);
 
       session.set_source_rgba(srcFrame.width, srcFrame.height, srcFrame.rgba);
-      const frameCfg = {
-        ...renderConfigBase,
-        frame: Math.round(t * fps),
-        compare_split: -1,
-        glitch: {
-          ...renderConfigBase.glitch,
-          time: t,
+      const normT = totalFrames > 1 ? i / (totalFrames - 1) : 0;
+      const frameCfg = applyEval(
+        {
+          ...renderConfigBase,
+          frame: Math.round(t * fps),
+          compare_split: -1,
+          glitch: {
+            ...renderConfigBase.glitch,
+            time: t,
+          },
         },
-      };
+        configAt ? configAt(normT) : null,
+      );
       const out = await session.export_rgba(JSON.stringify(frameCfg), maxWidth);
       encodedWidth = out.width;
       encodedHeight = out.height;
