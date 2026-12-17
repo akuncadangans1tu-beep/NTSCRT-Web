@@ -11,6 +11,10 @@ use ntscrt_web_engine::{
     app_shader_defaults, ntsc_default_values, ntsc_settings, DownscaleMethod, NtscKind,
     NtscSetting, CRT_SHADERS, HIDDEN_FROM_PANEL,
 };
+
+use crate::howl::{
+    Group as HowlGroup, Kind as HowlKind, Param as HowlParam, PARAMS as HowlParams,
+};
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -33,6 +37,9 @@ pub struct AppMetadata {
     pub glitch_groups: Vec<GroupMeta>,
     pub glitch_params: Vec<GlitchParamMeta>,
     pub glitch_defaults: BTreeMap<String, f64>,
+    pub howl_groups: Vec<GroupMeta>,
+    pub howl_params: Vec<HowlParamMeta>,
+    pub howl_defaults: BTreeMap<String, f64>,
     pub vcr_id: &'static str,
     pub vcr_tapes: Vec<VcrConditionMeta>,
     pub vcr_tape_keys: Vec<&'static str>,
@@ -139,6 +146,21 @@ pub struct GlitchParamMeta {
     pub help: &'static str,
     pub default_value: f64,
     pub kind: ParamKindMeta,
+}
+
+/// One Screen Loop (Howlaround) camera knob, straight from upstream's
+/// `howl::PARAMS` — the drag-pad coordinates arrive as sliders here (the
+/// preview's green-dot drag is a later UI).
+#[derive(Serialize)]
+pub struct HowlParamMeta {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub group: &'static str,
+    pub help: &'static str,
+    pub default_value: f64,
+    pub neutral_value: f64,
+    pub kind: ParamKindMeta,
+    pub position: bool,
 }
 
 #[derive(Serialize)]
@@ -280,6 +302,33 @@ pub fn build_metadata() -> AppMetadata {
 
     let glitch_defaults = gparams::GlitchSettings::default().values;
 
+    let howl_groups = HowlGroup::ALL
+        .iter()
+        .map(|g| GroupMeta { id: g.label().to_string(), label: g.label() })
+        .collect();
+    let howl_params = HowlParams
+        .iter()
+        .map(|p| HowlParamMeta {
+            id: p.id,
+            label: p.label,
+            group: p.group.label(),
+            help: p.help,
+            default_value: p.default_value,
+            neutral_value: p.neutral_value,
+            kind: match p.kind {
+                HowlKind::Slider { min, max, percent, unit, .. } => {
+                    ParamKindMeta::Slider { min, max, percent, unit }
+                }
+                HowlKind::Toggle => ParamKindMeta::Toggle,
+                HowlKind::Position { min, max } => {
+                    ParamKindMeta::Slider { min, max, percent: false, unit: "" }
+                }
+            },
+            position: p.is_position(),
+        })
+        .collect();
+    let howl_defaults = HowlParam::default_values();
+
     AppMetadata {
         ntscrt_sha: "252d2c93c8fd9b032219638834dd107e0fa4283b",
         downscale_methods: DownscaleMethod::ALL
@@ -317,6 +366,9 @@ pub fn build_metadata() -> AppMetadata {
         glitch_groups,
         glitch_params,
         glitch_defaults,
+        howl_groups,
+        howl_params,
+        howl_defaults,
         vcr_id: VCR_ID,
         vcr_tapes: TAPES.iter().map(convert_vcr_cond).collect(),
         vcr_tape_keys: TAPE_KEYS.to_vec(),

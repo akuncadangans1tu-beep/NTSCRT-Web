@@ -136,6 +136,7 @@ function makeDefaultConfig(meta) {
     downscale: { enabled: true, width: 320, method: "area" },
     glitch: { enabled: true, values: { ...meta.glitch_defaults }, time: 0.0 },
     shader: { enabled: true, preset: null, params: {} },
+    howl: { enabled: false, values: {}, seconds: 5 },
   };
 }
 
@@ -206,6 +207,7 @@ function updateTabDots() {
     vcr: vcrOn,
     glitch: c.glitch.enabled,
     shader: c.shader.enabled && Boolean(c.shader.preset),
+    howl: Boolean(c.howl?.enabled),
   };
   document.querySelectorAll(".tab-btn").forEach((btn) => {
     const key = btn.dataset.tab;
@@ -287,9 +289,13 @@ function buildRenderPayload() {
   };
 }
 
-function renderNow(opts = {}) {
+async function renderNow(opts = {}) {
   const allowDuringExport = Boolean(opts.allowDuringExport);
   if (!state.session || !state.config || state.sessionPoisoned || (state.exporting && !allowDuringExport)) return;
+  // The Screen Loop step awaits WASM — never let two renders overlap.
+  if (state.renderNowBusy) return;
+  state.renderNowBusy = true;
+  try {
   // Wait briefly if the requested CRT shader pack is still downloading/compiling.
   if (state.config.shader.enabled && state.config.shader.preset) {
     let loadedId = null;
@@ -309,6 +315,25 @@ function renderNow(opts = {}) {
     }
   }
   syncCanvasSize();
+  // Screen Loop (stills only): film the scene first — this rebuilds the
+  // tunnel when a knob, the look, the size, or the source changed, then
+  // sets the camera's picture as the pipeline's source.
+  if (state.config.howl?.enabled && !state.video && state.session.howl_frame) {
+    try {
+      state.currentStep = "howl_frame";
+      const seconds = Number(state.config.howl.seconds);
+      const span = Number.isFinite(seconds) && seconds >= 0.5 ? seconds : 5;
+      const t = (performance.now() / 1000) % span;
+      const rep = JSON.parse(await state.session.howl_frame(JSON.stringify(buildRenderPayload()), t));
+      if (rep.rebuilt && Number(rep.ms) >= 500) {
+        showNotice(`Screen Loop: tunnel built in ${Math.round(rep.ms)} ms`, 3000);
+      }
+    } catch (err) {
+      recordSessionFailure(state.currentStep, err);
+      showError("Screen Loop Error", String(err));
+      return;
+    }
+  }
   try {
     state.currentStep = `render(${state.config.shader.enabled ? state.config.shader.preset : "nocrt"})`;
     const json = state.session.render(JSON.stringify(buildRenderPayload()));
@@ -317,6 +342,10 @@ function renderNow(opts = {}) {
     state.croppedSize = { width: stats.cropped_width, height: stats.cropped_height };
     clearError();
     updatePipelineStrip(stats);
+    // Keep the loop's camera running: its move plays over `seconds`.
+    if (state.config.howl?.enabled && !state.video && !state.exporting) {
+      scheduleRender();
+    }
   } catch (err) {
     recordSessionFailure(state.currentStep, err);
     if (state.sessionPoisoned) {
@@ -324,6 +353,9 @@ function renderNow(opts = {}) {
     } else {
       showError("Render Error", String(err));
     }
+  }
+  } finally {
+    state.renderNowBusy = false;
   }
 }
 
@@ -449,6 +481,26 @@ async function applyPreset(entry) {
     if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
     const preset = await resp.json();
 
+    if (entry.uses_howl || preset.kind === "ntscrt-video-feedback") {
+      // Screen Loop preset: camera settings only — the look stays what you
+      // have (upstream's Screen Loop renders with the Export settings).
+      const values = { ...(state.meta.howl_defaults || {}), ...(preset.values || {}) };
+      const seconds = Number.isFinite(preset.seconds)
+        ? Math.min(60, Math.max(0.5, preset.seconds))
+        : 5;
+      state.config = { ...state.config, howl: { enabled: true, values, seconds } };
+      state.activePresetId = entry.id;
+      state.activePresetMeta = entry;
+      state.activeTab = "howl";
+      showNotice(
+        `Screen Loop applied — “${entry.name}” (${Object.keys(preset.values || {}).length} camera settings); the feedback pass runs on every render.`,
+      );
+      renderPresetList();
+      renderInspector();
+      scheduleRender();
+      return;
+    }
+
     const base = makeDefaultConfig(state.meta);
     base.version = typeof preset.version === "number" ? preset.version : 4;
     base.frame = state.config.frame;
@@ -507,11 +559,7 @@ async function applyPreset(entry) {
     state.activePresetId = entry.id;
     state.activePresetMeta = entry;
 
-    if (entry.uses_howl) {
-      showNotice(
-        `"${entry.name}" uses Screen Loop (multi-frame Howlaround feedback), which is planned for Stage 2. Its Downscale, NTSC, VCR, Glitch, and CRT settings are applied.`,
-      );
-    } else if (base.shader.enabled && reqShader && !okSet.has(reqShader)) {
+    if (base.shader.enabled && reqShader && !okSet.has(reqShader)) {
       showNotice(
         `"${entry.name}" requested CRT shader '${reqShader}', which is unavailable in this build. Switched to '${base.shader.preset}'.`,
       );
@@ -1229,6 +1277,104 @@ function renderGlitchTab(root) {
   );
 }
 
+// Screen Loop (Howlaround): the feedback pass's camera knobs, straight from
+// upstream `howl::PARAMS` via WASM metadata.
+function ensureHowlConfig() {
+  const cfg =
+    state.config.howl ||
+    (state.config.howl = { enabled: false, values: {}, seconds: 5 });
+  cfg.values = { ...(state.meta?.howl_defaults || {}), ...(cfg.values || {}) };
+  if (!Number.isFinite(cfg.seconds)) cfg.seconds = 5;
+  return cfg;
+}
+
+// A Screen Loop knob turn rebuilds the tunnel (upstream debounces its
+// drafts too) — so dragging a slider rebuilds once when it settles.
+let howlKnobTimer = 0;
+function howlKnobChanged() {
+  clearTimeout(howlKnobTimer);
+  howlKnobTimer = setTimeout(() => scheduleRender(), 400);
+}
+
+function renderHowlTab(root) {
+  const cfg = ensureHowlConfig();
+  root.appendChild(
+    makeStageHeader("Screen Loop (Howlaround)", cfg.enabled, (on) => {
+      cfg.enabled = on;
+      if (!on) state.session?.howl_end?.();
+      renderInspector();
+      scheduleRender();
+    }),
+  );
+  root.appendChild(
+    el("div", {
+      class: "ctrl-caption",
+      text: "A camcorder pointed at the TV that shows its own picture: every pass through the loop carries your current look. Screen Loop presets in the Preset menu apply these camera settings.",
+    }),
+  );
+  root.appendChild(
+    makeSliderControl({
+      label: "Length (seconds)",
+      value: cfg.seconds,
+      min: 0.5,
+      max: 60,
+      step: 0.5,
+      defaultValue: 5,
+      help: "How long the camera's move runs on a still: a drift, push, or spin spans this much time, and a seamless loop repeats over it.",
+      onChange: (v) => {
+        cfg.seconds = v;
+        howlKnobChanged();
+      },
+    }),
+  );
+  if (!state.meta?.howl_groups) return;
+  for (const grp of state.meta.howl_groups) {
+    const params = state.meta.howl_params.filter((p) => p.group === grp.label);
+    if (!params.length) continue;
+    const fields = el("div", { class: "section-fields" });
+    for (const p of params) {
+      const val = cfg.values[p.id] ?? p.default_value;
+      if (p.kind.type === "toggle") {
+        fields.appendChild(
+          makeToggleControl({
+            label: p.label,
+            checked: val >= 0.5,
+            help: p.help,
+            onChange: (v) => {
+              cfg.values[p.id] = v ? 1 : 0;
+              howlKnobChanged();
+            },
+          }),
+        );
+      } else if (p.kind.type === "slider") {
+        fields.appendChild(
+          makeSliderControl({
+            label: p.label,
+            value: val,
+            min: p.kind.min,
+            max: p.kind.max,
+            step: (p.kind.max - p.kind.min) / 200,
+            defaultValue: p.default_value,
+            percent: p.kind.percent,
+            unit: p.kind.unit,
+            help: p.help,
+            onChange: (v) => {
+              cfg.values[p.id] = v;
+              howlKnobChanged();
+            },
+          }),
+        );
+      }
+    }
+    root.appendChild(
+      el("details", { class: "section-card", open: true }, [
+        el("summary", { text: grp.label }),
+        fields,
+      ]),
+    );
+  }
+}
+
 function renderShaderParamItem(item, s) {
   const { param: p, pres } = item;
   const cur = s.params[p.name] !== undefined ? s.params[p.name] : p.initial;
@@ -1413,6 +1559,7 @@ function renderInspector() {
     case "downscale": renderDownscaleTab(root); break;
     case "vcr": renderVcrTab(root); break;
     case "glitch": renderGlitchTab(root); break;
+    case "howl": renderHowlTab(root); break;
     case "shader": renderShaderTab(root); break;
   }
 }
@@ -1759,6 +1906,9 @@ async function openVideoExportDialog() {
 
 async function runVideoExport() {
   if (!state.video || !state.session || state.sessionPoisoned || state.exporting) return;
+  if (state.config.howl?.enabled) {
+    showNotice("Screen Loop runs on still previews; this video export renders the flat picture.", 6000);
+  }
   const format = $("vexp-format").value;
   const maxWidth = Number($("vexp-scale").value || 0);
   const fps = Number($("vexp-fps").value || 30);
