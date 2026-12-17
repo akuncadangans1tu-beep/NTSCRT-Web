@@ -21,6 +21,7 @@ import {
   shaderPresentation,
   shaderSections,
 } from "./param-ui.js";
+import { EASINGS, applyEval, evaluateTimeline } from "./timeline.js";
 
 const $ = (id) => document.getElementById(id);
 
@@ -137,6 +138,7 @@ function makeDefaultConfig(meta) {
     glitch: { enabled: true, values: { ...meta.glitch_defaults }, time: 0.0 },
     shader: { enabled: true, preset: null, params: {} },
     howl: { enabled: false, values: {}, seconds: 5 },
+    timeline: { enabled: false, keys: [] },
   };
 }
 
@@ -208,6 +210,7 @@ function updateTabDots() {
     glitch: c.glitch.enabled,
     shader: c.shader.enabled && Boolean(c.shader.preset),
     howl: Boolean(c.howl?.enabled),
+    timeline: Boolean(c.timeline?.enabled && c.timeline.keys?.length),
   };
   document.querySelectorAll(".tab-btn").forEach((btn) => {
     const key = btn.dataset.tab;
@@ -283,10 +286,17 @@ function scheduleRender() {
 }
 
 function buildRenderPayload() {
-  return {
+  const cfg = {
     ...state.config,
     compare_split: state.compareEnabled ? state.compareSplit : -1,
   };
+  // Timeline keyframes overlay the animated values at the playhead
+  // (stills have no playhead — state.timelineT stays null there).
+  const tl = state.config.timeline;
+  if (tl?.enabled && tl.keys?.length && state.timelineT != null) {
+    applyEval(cfg, evaluateTimeline(tl.keys, state.timelineT, state));
+  }
+  return cfg;
 }
 
 async function renderNow(opts = {}) {
@@ -1375,6 +1385,151 @@ function renderHowlTab(root) {
   }
 }
 
+// Timeline: whole-state keyframes over a clip — upstream's
+// Timeline.swift / port/engine/src/timeline.rs editor rules.
+function timelinePlayhead() {
+  const v = state.video?.video;
+  if (!v) return null;
+  const d = v.duration;
+  return Number.isFinite(d) && d > 0 ? Math.min(1, Math.max(0, v.currentTime / d)) : null;
+}
+
+function ensureTimelineConfig() {
+  const tl =
+    state.config.timeline || (state.config.timeline = { enabled: false, keys: [] });
+  if (!Array.isArray(tl.keys)) tl.keys = [];
+  return tl;
+}
+
+function snapshotTimelineKey(t) {
+  const c = state.config;
+  return {
+    t,
+    easing: "Linear",
+    ntsc: structuredClone(c.ntsc?.settings || {}),
+    glitch: structuredClone(c.glitch?.values || {}),
+    digital: structuredClone(c.digital?.values || {}),
+    shader: structuredClone(c.shader?.params || {}),
+  };
+}
+
+function setTimelineKeyAtPlayhead() {
+  const tl = ensureTimelineConfig();
+  const pt = timelinePlayhead();
+  if (pt == null) return false;
+  const snap = snapshotTimelineKey(pt);
+  // Parked on an existing key? Update it (keeping its easing) — upstream
+  // `set_key_at_playhead`.
+  const i = tl.keys.findIndex((k) => Math.abs(k.t - pt) < 0.01);
+  if (i >= 0) {
+    snap.easing = tl.keys[i].easing;
+    tl.keys[i] = snap;
+  } else {
+    tl.keys.push(snap);
+    tl.keys.sort((a, b) => a.t - b.t);
+  }
+  return true;
+}
+
+function seekTimelineKey(k) {
+  const v = state.video?.video;
+  if (!v || !(v.duration > 0)) return;
+  v.currentTime = k.t * v.duration;
+  pushCurrentVideoFrame(true);
+}
+
+function renderTimelineTab(root) {
+  const tl = ensureTimelineConfig();
+  root.appendChild(
+    makeStageHeader("Timeline (keyframes)", tl.enabled, (on) => {
+      tl.enabled = on;
+      renderInspector();
+      scheduleRender();
+    }),
+  );
+  root.appendChild(
+    el("div", {
+      class: "ctrl-caption",
+      text: "Keys snapshot NTSC, Glitch, Digital, and CRT parameters at the video's playhead; playback and exports interpolate between them with upstream's easing rules. Load a video, scrub to a moment, and set a key.",
+    }),
+  );
+  const t = timelinePlayhead();
+  root.appendChild(
+    el("div", { class: "chip-grid" }, [
+      el("button", {
+        type: "button",
+        class: "chip",
+        text: t == null ? "Set key (load a video first)" : `Set key at ${(t * 100).toFixed(1)}%`,
+        title: "Snapshot every animatable value at the playhead; updates the key already parked there.",
+        onclick: () => {
+          if (setTimelineKeyAtPlayhead()) {
+            renderInspector();
+            scheduleRender();
+          }
+        },
+      }),
+    ]),
+  );
+  if (!tl.keys.length) return;
+  tl.keys.forEach((k, idx) => {
+    const body = el("div", { class: "section-fields" });
+    body.appendChild(
+      makeSelectControl({
+        label: "Easing (segment leaving this key)",
+        value: Math.max(0, EASINGS.indexOf(k.easing)),
+        options: EASINGS.map((name, i) => ({ value: i, label: name })),
+        help: "How the values move from this key toward the next; Hold stays at this key until the next one.",
+        onChange: (v) => {
+          k.easing = EASINGS[Number(v)] || "Linear";
+          scheduleRender();
+        },
+      }),
+    );
+    body.appendChild(
+      el("div", { class: "chip-grid" }, [
+        el("button", {
+          type: "button",
+          class: "chip",
+          text: "Go to playhead",
+          onclick: () => seekTimelineKey(k),
+        }),
+        el("button", {
+          type: "button",
+          class: "chip",
+          text: "Update from playhead",
+          title: "Re-snapshot every value at the playhead into this key.",
+          onclick: () => {
+            const pt = timelinePlayhead();
+            if (pt == null) return;
+            const snap = snapshotTimelineKey(pt);
+            snap.easing = k.easing;
+            snap.t = k.t;
+            tl.keys[idx] = snap;
+            renderInspector();
+            scheduleRender();
+          },
+        }),
+        el("button", {
+          type: "button",
+          class: "chip",
+          text: "Delete",
+          onclick: () => {
+            tl.keys.splice(idx, 1);
+            renderInspector();
+            scheduleRender();
+          },
+        }),
+      ]),
+    );
+    root.appendChild(
+      el("details", { class: "section-card", open: false }, [
+        el("summary", { text: `Key ${idx + 1} — ${(k.t * 100).toFixed(1)}%` }),
+        body,
+      ]),
+    );
+  });
+}
+
 function renderShaderParamItem(item, s) {
   const { param: p, pres } = item;
   const cur = s.params[p.name] !== undefined ? s.params[p.name] : p.initial;
@@ -1560,6 +1715,7 @@ function renderInspector() {
     case "vcr": renderVcrTab(root); break;
     case "glitch": renderGlitchTab(root); break;
     case "howl": renderHowlTab(root); break;
+    case "timeline": renderTimelineTab(root); break;
     case "shader": renderShaderTab(root); break;
   }
 }
@@ -1587,6 +1743,7 @@ function stopVideoLoop() {
 
 function clearVideoMode() {
   stopVideoLoop();
+  state.timelineT = null;
   if (state.video) {
     URL.revokeObjectURL(state.video.url);
     state.video.video.removeAttribute("src");
@@ -1687,6 +1844,9 @@ function pushCurrentVideoFrame(renderImmediately = false) {
 
   const t = Math.max(0, v.currentTime || 0);
   const frameIdx = Math.round(t * state.videoFps);
+  // The timeline's playhead is the clip's position (upstream: on a clip
+  // the timeline IS the clip).
+  state.timelineT = v.duration > 0 ? Math.min(1, t / v.duration) : 0;
   state.sourceSize = { width: grabbed.width, height: grabbed.height };
   state.config.frame = frameIdx;
   state.config.glitch.time = t;
@@ -1943,6 +2103,13 @@ async function runVideoExport() {
   try {
     const support = format === "gif" ? null : await probeVideoExportSupport(640, 480, fps);
     const renderConfigBase = buildRenderPayload();
+    // Timeline keyframes over the clip (upstream: on a clip the timeline
+    // is the clip; t runs 0..1 over the exported frames).
+    const tlKeys =
+      state.config.timeline?.enabled && state.config.timeline.keys?.length
+        ? state.config.timeline.keys
+        : null;
+    const configAt = tlKeys ? (normT) => evaluateTimeline(tlKeys, normT, state) : null;
     let result;
     if (format === "gif") {
       result = await exportGifOffline({
@@ -1953,6 +2120,7 @@ async function runVideoExport() {
         maxWidth,
         previewMaxEdge: previewMaxEdgeForMode(),
         renderConfigBase,
+        configAt,
         session: state.session,
         onProgress,
         signal: abort.signal,
@@ -1968,6 +2136,7 @@ async function runVideoExport() {
         previewMaxEdge: previewMaxEdgeForMode(),
         keepAudio,
         renderConfigBase,
+        configAt,
         session: state.session,
         onProgress,
         signal: abort.signal,
@@ -1987,6 +2156,8 @@ async function runVideoExport() {
           state.session.set_source_rgba(grabbed.width, grabbed.height, grabbed.rgba);
           state.config.frame = frameIdx;
           state.config.glitch.time = t;
+          const dur = state.video?.video?.duration || 0;
+          state.timelineT = dur > 0 ? Math.min(1, t / dur) : 0;
           renderNow({ allowDuringExport: true });
         },
         onProgress,
