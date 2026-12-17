@@ -109,6 +109,27 @@ impl NtScrtSession {
         serde_json::to_string(&stats).map_err(|e| JsValue::from_str(&e.to_string()))
     }
 
+    /// Preview present fallback for browsers whose GPU canvas will not
+    /// composite: same pipeline + blit, read back for a 2D canvas.
+    /// Returns `[statsJson, width, height, rgbaUint8Array]`.
+    pub async fn render_mirror(&mut self, config_json: String) -> Result<js_sys::Array, JsValue> {
+        let cfg: RenderConfig = serde_json::from_str(&config_json)
+            .map_err(|e| JsValue::from_str(&format!("invalid render config: {e}")))?;
+        let (stats, w, h, rgba) = self
+            .engine
+            .render_mirror(&cfg)
+            .await
+            .map_err(|e| JsValue::from_str(&format!("{e:#}")))?;
+        let stats_json =
+            serde_json::to_string(&stats).map_err(|e| JsValue::from_str(&e.to_string()))?;
+        let arr = js_sys::Array::new();
+        arr.push(&JsValue::from_str(&stats_json));
+        arr.push(&JsValue::from_f64(w as f64));
+        arr.push(&JsValue::from_f64(h as f64));
+        arr.push(&js_sys::Uint8Array::from(rgba.as_slice()).into());
+        Ok(arr)
+    }
+
     /// Screen Loop (Howlaround): (re)build the feedback loop when its
     /// settings, look, size, or scene changed — running the tunnel build —
     /// then film the scene at `time` (seconds) and set the camera's picture

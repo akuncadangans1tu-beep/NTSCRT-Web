@@ -67,6 +67,16 @@ const state = {
   videoFrameBusy: false,
   videoLastRenderedTime: -1,
   videoAbort: null,
+
+  // Preview present mode: "gpu" = native canvas swapchain, "cpu" = mirror
+  // readback into a 2D canvas (for browsers whose GPU canvas never composites).
+  presentMode: (() => {
+    try {
+      return localStorage.getItem("ntscrt-present") === "cpu" ? "cpu" : "gpu";
+    } catch {
+      return "gpu";
+    }
+  })(),
 };
 
 // Capture Rust panic / WebGL2 / unhandled errors into `lastConsolePanic` so the
@@ -293,6 +303,41 @@ document.addEventListener("visibilitychange", () => {
 });
 window.addEventListener("focus", reconfigureSurface);
 
+// ---- Present mode: GPU canvas vs CPU mirror ----
+function applyPresentModeUI() {
+  const cpu = state.presentMode === "cpu";
+  const gpuCanvas = $("ntscrt-canvas");
+  const mirrorCanvas = $("mirror-canvas");
+  if (gpuCanvas) gpuCanvas.hidden = cpu;
+  if (mirrorCanvas) mirrorCanvas.hidden = !cpu;
+  const btn = $("present-toggle");
+  if (btn) {
+    btn.textContent = cpu ? "CPU mirror" : "GPU canvas";
+    btn.classList.toggle("active", cpu);
+  }
+}
+
+// CPU-mirror present: identical pipeline + blit (fit, compare split, edge
+// frame), pixels read back and painted into a 2D canvas — bypasses the
+// WebGPU/WebGL swapchain entirely. Returns the stats JSON so the readout,
+// pipeline strip, and counters behave exactly like the GPU path.
+async function renderMirrorFrame(payload) {
+  const arr = await state.session.render_mirror(payload);
+  const statsJson = arr[0];
+  const w = Math.max(1, Number(arr[1]) | 0);
+  const h = Math.max(1, Number(arr[2]) | 0);
+  const bytes = arr[3];
+  const canvas = $("mirror-canvas");
+  if (canvas.width !== w || canvas.height !== h) {
+    canvas.width = w;
+    canvas.height = h;
+  }
+  const clamped = new Uint8ClampedArray(bytes.length);
+  clamped.set(bytes);
+  canvas.getContext("2d").putImageData(new ImageData(clamped, w, h), 0, 0);
+  return statsJson;
+}
+
 function scheduleRender() {
   updateTabDots();
   if (!state.session || state.renderQueued) return;
@@ -364,7 +409,16 @@ async function renderNow(opts = {}) {
   }
   try {
     state.currentStep = `render(${state.config.shader.enabled ? state.config.shader.preset : "nocrt"})`;
-    const json = state.session.render(JSON.stringify(buildRenderPayload()));
+    const payload = JSON.stringify(buildRenderPayload());
+    const useMirror =
+      state.presentMode === "cpu" && typeof state.session.render_mirror === "function";
+    if (state.presentMode === "cpu" && !useMirror) {
+      // Stale wasm without the mirror method — snap back so the GPU canvas
+      // isn't left hidden with nothing painted.
+      state.presentMode = "gpu";
+      applyPresentModeUI();
+    }
+    const json = useMirror ? await renderMirrorFrame(payload) : state.session.render(payload);
     updateChromaMeter();
     const stats = JSON.parse(json);
     state.croppedSize = { width: stats.cropped_width, height: stats.cropped_height };
@@ -2353,6 +2407,23 @@ function bindEvents() {
   $("btn-pattern").addEventListener("click", () => {
     state.sourcePatternIdx = (state.sourcePatternIdx + 1) % 2;
     loadSourcePattern(state.sourcePatternIdx);
+  });
+
+  applyPresentModeUI();
+  $("present-toggle").addEventListener("click", () => {
+    state.presentMode = state.presentMode === "cpu" ? "gpu" : "cpu";
+    try {
+      localStorage.setItem("ntscrt-present", state.presentMode);
+    } catch {
+      /* private mode — session-only */
+    }
+    applyPresentModeUI();
+    showNotice(
+      state.presentMode === "cpu"
+        ? "Preview: CPU mirror — same pipeline, pixels read back to a 2D canvas (slower, but works when the GPU canvas stays black)."
+        : "Preview: GPU canvas — direct WebGPU/WebGL present.",
+    );
+    scheduleRender();
   });
 
   $("btn-compare").addEventListener("click", () => {

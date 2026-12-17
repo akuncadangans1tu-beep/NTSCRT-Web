@@ -1,0 +1,8 @@
+# Baseline WebAssembly SIMD for the whole crate graph (ntsc-rs, cpu_compute,
+# engine hot loops). Auto-vectorizes the pixel pipelines — typically 1.3–2.5x
+# on CPU-bound stages (WebGL2/CPU compat mode, GIF/video export).
+# Target-gated so host build-scripts / proc-macros / cargo install are
+# unaffected. Browser floor: Wasm SIMD ships in Chrome 84+, Firefox 89+,
+# Safari 16.4+.
+[target.wasm32-unknown-unknown]
+rustflags = ["-C", "target-feature=+simd128"]

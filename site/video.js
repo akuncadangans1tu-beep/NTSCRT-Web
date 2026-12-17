@@ -369,13 +369,30 @@ export async function exportVideoOffline({
     const keyframeEvery = Math.max(1, Math.round(fps * 2));
     let lastYieldMs = performance.now();
 
+    // One-frame lookahead: seek+grab of frame i+1 overlaps the render+encode
+    // of frame i (the video element idles while export_rgba runs), hiding
+    // most of the per-frame seek latency — the dominant export cost on
+    // mobile. Only one seekGrab is ever in flight; it never rejects.
+    const seekGrab = async (idx) => {
+      const tt = inTime + idx / fps;
+      try {
+        await seekVideo(videoMeta.video, tt);
+        return { tt, frame: grabber.grab(videoMeta.video, previewMaxEdge) };
+      } catch {
+        return { tt, frame: null };
+      }
+    };
+    let pendingSeek = null;
+
     for (let i = 0; i < totalFrames; i++) {
       if (signal?.aborted) throw new DOMException("Export cancelled", "AbortError");
       if (videoEncodeErr) throw videoEncodeErr;
 
-      const t = inTime + i / fps;
-      await seekVideo(videoMeta.video, t);
-      const srcFrame = grabber.grab(videoMeta.video, previewMaxEdge);
+      const cur = pendingSeek ? await pendingSeek : await seekGrab(i);
+      // Kick off the next seek NOW so it runs during this frame's work.
+      pendingSeek = i + 1 < totalFrames ? seekGrab(i + 1) : null;
+      const t = cur.tt;
+      const srcFrame = cur.frame;
       if (!srcFrame) throw new Error(`Failed reading frame ${i + 1} from video.`);
 
       session.set_source_rgba(srcFrame.width, srcFrame.height, srcFrame.rgba);
@@ -502,14 +519,33 @@ export async function exportVideoOffline({
       }
 
       const rgbaClamped = new Uint8ClampedArray(out.rgba.buffer, out.rgba.byteOffset, out.rgba.byteLength);
-      paintCtx.putImageData(new ImageData(rgbaClamped, out.width, out.height), 0, 0);
 
       const tsUs = Math.round((i * 1_000_000) / fps);
       const durUs = Math.max(1, Math.round(((i + 1) * 1_000_000) / fps) - tsUs);
-      const vf = new VideoFrame(paintCanvas, {
-        timestamp: tsUs,
-        duration: durUs,
-      });
+      // Fast path: hand the raw RGBA straight to VideoFrame — skips the 2D
+      // canvas putImageData round-trip. Falls back to the canvas path when
+      // dimensions are odd (encoders want even) or the constructor rejects.
+      let vf = null;
+      if (out.width === encodedWidth && out.height === encodedHeight) {
+        try {
+          vf = new VideoFrame(rgbaClamped, {
+            format: "RGBA",
+            codedWidth: out.width,
+            codedHeight: out.height,
+            timestamp: tsUs,
+            duration: durUs,
+          });
+        } catch {
+          vf = null;
+        }
+      }
+      if (!vf) {
+        paintCtx.putImageData(new ImageData(rgbaClamped, out.width, out.height), 0, 0);
+        vf = new VideoFrame(paintCanvas, {
+          timestamp: tsUs,
+          duration: durUs,
+        });
+      }
       encoder.encode(vf, { keyFrame: i % keyframeEvery === 0 });
       vf.close();
 
@@ -614,13 +650,64 @@ export async function exportGifOffline({
   const startMs = performance.now();
   let lastYieldMs = performance.now();
 
+  // Palette reuse: quantize (the GIF loop's biggest CPU cost) only on the
+  // first frame, a sampled scene-change signal, or a periodic safety pass —
+  // applyPalette builds its LUT cheaply from the retained palette.
+  let palette = null;
+  let paletteSample = null;
+  const sampleOf = (px) => {
+    const n = px.length >>> 2;
+    const step = Math.max(1, Math.floor(n / 1500));
+    const out = new Uint8Array(Math.ceil(n / step) * 3);
+    let k = 0;
+    for (let p = 0; p < n; p += step) {
+      const o = p << 2;
+      out[k++] = px[o];
+      out[k++] = px[o + 1];
+      out[k++] = px[o + 2];
+    }
+    return out;
+  };
+  const sampleDrift = (px, ref) => {
+    if (!ref) return 255;
+    const n = px.length >>> 2;
+    const step = Math.max(1, Math.floor(n / 1500));
+    let sum = 0;
+    let cnt = 0;
+    let k = 0;
+    for (let p = 0; p < n; p += step) {
+      const o = p << 2;
+      sum +=
+        Math.abs(px[o] - ref[k]) +
+        Math.abs(px[o + 1] - ref[k + 1]) +
+        Math.abs(px[o + 2] - ref[k + 2]);
+      k += 3;
+      cnt++;
+    }
+    return cnt ? sum / (cnt * 3) : 0;
+  };
+
+  // One-frame lookahead (see exportVideoOffline): overlap seek+grab of the
+  // next frame with this frame's render/quantize/write. Never rejects.
+  const seekGrab = async (idx) => {
+    const tt = inTime + idx / fps;
+    try {
+      await seekVideo(videoMeta.video, tt);
+      return { tt, frame: grabber.grab(videoMeta.video, previewMaxEdge) };
+    } catch {
+      return { tt, frame: null };
+    }
+  };
+  let pendingSeek = null;
+
   try {
     for (let i = 0; i < totalFrames; i++) {
       if (signal?.aborted) throw new DOMException("Export cancelled", "AbortError");
 
-      const t = inTime + i / fps;
-      await seekVideo(videoMeta.video, t);
-      const srcFrame = grabber.grab(videoMeta.video, previewMaxEdge);
+      const cur = pendingSeek ? await pendingSeek : await seekGrab(i);
+      pendingSeek = i + 1 < totalFrames ? seekGrab(i + 1) : null;
+      const t = cur.tt;
+      const srcFrame = cur.frame;
       if (!srcFrame) throw new Error(`Failed reading frame ${i + 1} from video.`);
 
       session.set_source_rgba(srcFrame.width, srcFrame.height, srcFrame.rgba);
@@ -645,7 +732,13 @@ export async function exportGifOffline({
       // buffer) — required by gifenc, which rebuilds typed views over
       // input.buffer without honoring byteOffset.
       const pixels = out.rgba instanceof Uint8Array ? out.rgba : new Uint8Array(out.rgba);
-      const palette = quantize(pixels, 256, { format: "rgb565" });
+      // Refresh the palette on scene change (sampled drift), every 15 frames
+      // as a safety net, or when absent — otherwise reuse it (grain alone
+      // averages ~20 mean-abs-diff; real cuts spike well past 40).
+      if (!palette || i % 15 === 0 || sampleDrift(pixels, paletteSample) > 40) {
+        palette = quantize(pixels, 256, { format: "rgb565" });
+        paletteSample = sampleOf(pixels);
+      }
       const index = applyPalette(pixels, palette, "rgb565");
       gif.writeFrame(index, encodedWidth, encodedHeight, { palette, delay: delayMs });
 
