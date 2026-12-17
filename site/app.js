@@ -4,6 +4,7 @@
 import { generatePattern } from "./sample.js";
 import {
   createFrameGrabber,
+  exportGifOffline,
   exportVideoMediaRecorder,
   exportVideoOffline,
   formatTime,
@@ -1717,11 +1718,14 @@ function updateVideoExportSummary() {
   const fps = Number($("vexp-fps").value || 30);
   const { inTime, outTime, dur } = getExportClipBounds();
   const frames = Math.max(1, Math.round(dur * fps));
+  const isGif = $("vexp-format").value === "gif";
   const fmt = $("vexp-format").value.toUpperCase();
   const scaleVal = Number($("vexp-scale").value || 0);
   const scaleTxt = scaleVal > 0 ? `≤ ${scaleVal}px` : "Native";
+  $("vexp-audio").disabled = isGif;
   $("vexp-summary").textContent =
-    `${formatTime(inTime)} → ${formatTime(outTime)} (${dur.toFixed(2)}s) · ${frames} frames @ ${fps} fps · ${fmt} · ${scaleTxt}`;
+    `${formatTime(inTime)} → ${formatTime(outTime)} (${dur.toFixed(2)}s) · ${frames} frames @ ${fps} fps · ${fmt} · ${scaleTxt}` +
+    (isGif ? " · silent — keep clips short, GIFs get big" : "");
 }
 
 async function openVideoExportDialog() {
@@ -1777,7 +1781,7 @@ async function runVideoExport() {
     if (p.phase === "audio") {
       $("vexp-progress-text").textContent = "Decoding audio track...";
     } else if (p.phase === "muxing") {
-      $("vexp-progress-text").textContent = "Finalizing & muxing video...";
+      $("vexp-progress-text").textContent = "Finalizing export...";
     } else {
       const etaTxt = p.etaSec != null && Number.isFinite(p.etaSec)
         ? ` · ETA ${Math.ceil(p.etaSec)}s`
@@ -1787,10 +1791,23 @@ async function runVideoExport() {
   };
 
   try {
-    const support = await probeVideoExportSupport(640, 480, fps);
+    const support = format === "gif" ? null : await probeVideoExportSupport(640, 480, fps);
     const renderConfigBase = buildRenderPayload();
     let result;
-    if (support.hasWebCodecs && (support.webmCodec || support.mp4Codec)) {
+    if (format === "gif") {
+      result = await exportGifOffline({
+        videoMeta: state.video,
+        fps,
+        inTime,
+        outTime,
+        maxWidth,
+        previewMaxEdge: previewMaxEdgeForMode(),
+        renderConfigBase,
+        session: state.session,
+        onProgress,
+        signal: abort.signal,
+      });
+    } else if (support.hasWebCodecs && (support.webmCodec || support.mp4Codec)) {
       result = await exportVideoOffline({
         videoMeta: state.video,
         format,
@@ -2073,6 +2090,9 @@ function bindEvents() {
   ["vexp-format", "vexp-scale", "vexp-fps", "vexp-range"].forEach((id) => {
     $(id).addEventListener("change", updateVideoExportSummary);
   });
+  for (const id of ["vexp-format", "vexp-scale", "vexp-fps", "vexp-range"]) {
+    $(id).addEventListener("change", updateVideoExportSummary);
+  }
   $("vexp-start").addEventListener("click", runVideoExport);
   $("vexp-cancel").addEventListener("click", () => {
     state.videoAbort?.abort();

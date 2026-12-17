@@ -12,6 +12,7 @@ import {
   ArrayBufferTarget as Mp4ArrayBufferTarget,
   Muxer as Mp4Muxer,
 } from "./vendor/mp4-muxer.mjs";
+import { GIFEncoder, applyPalette, quantize } from "./vendor/gifenc.mjs";
 
 export function formatTime(seconds) {
   const s = Math.max(0, Number.isFinite(seconds) ? seconds : 0);
@@ -569,6 +570,108 @@ export async function exportVideoOffline({
         // ignore
       }
     }
+    videoMeta.video.muted = prevMuted;
+    await seekVideo(videoMeta.video, prevTime);
+  }
+}
+
+/**
+ * Offline animated-GIF export: the same seek/grab/render loop as the WebCodecs
+ * path, but every frame is quantized (vendored MIT gifenc, per-frame local
+ * palette) into a looping GIF89a. Needs no WebCodecs, carries no audio.
+ */
+export async function exportGifOffline({
+  videoMeta,
+  fps,
+  inTime,
+  outTime,
+  maxWidth,
+  previewMaxEdge,
+  renderConfigBase,
+  session,
+  onProgress,
+  signal,
+}) {
+  const duration = Math.max(0.05, outTime - inTime);
+  const totalFrames = Math.max(1, Math.round(duration * fps));
+  const grabber = createFrameGrabber();
+  const prevTime = videoMeta.video.currentTime;
+  const prevMuted = videoMeta.video.muted;
+  videoMeta.video.pause();
+  videoMeta.video.muted = true;
+
+  const gif = GIFEncoder();
+  const delayMs = 1000 / fps;
+  let encodedWidth = 0;
+  let encodedHeight = 0;
+  const startMs = performance.now();
+  let lastYieldMs = performance.now();
+
+  try {
+    for (let i = 0; i < totalFrames; i++) {
+      if (signal?.aborted) throw new DOMException("Export cancelled", "AbortError");
+
+      const t = inTime + i / fps;
+      await seekVideo(videoMeta.video, t);
+      const srcFrame = grabber.grab(videoMeta.video, previewMaxEdge);
+      if (!srcFrame) throw new Error(`Failed reading frame ${i + 1} from video.`);
+
+      session.set_source_rgba(srcFrame.width, srcFrame.height, srcFrame.rgba);
+      const frameCfg = {
+        ...renderConfigBase,
+        frame: Math.round(t * fps),
+        compare_split: -1,
+        glitch: {
+          ...renderConfigBase.glitch,
+          time: t,
+        },
+      };
+      const out = await session.export_rgba(JSON.stringify(frameCfg), maxWidth);
+      encodedWidth = out.width;
+      encodedHeight = out.height;
+
+      // export_rgba returns a JS-owned Uint8Array (byteOffset 0, exact-length
+      // buffer) — required by gifenc, which rebuilds typed views over
+      // input.buffer without honoring byteOffset.
+      const pixels = out.rgba instanceof Uint8Array ? out.rgba : new Uint8Array(out.rgba);
+      const palette = quantize(pixels, 256, { format: "rgb565" });
+      const index = applyPalette(pixels, palette, "rgb565");
+      gif.writeFrame(index, encodedWidth, encodedHeight, { palette, delay: delayMs });
+
+      const elapsed = (performance.now() - startMs) / 1000;
+      const done = i + 1;
+      const rate = elapsed / done;
+      const etaSec = done < totalFrames ? rate * (totalFrames - done) : 0;
+      onProgress?.({
+        phase: "video",
+        frame: done,
+        totalFrames,
+        pct: Math.round((done / totalFrames) * 100),
+        etaSec,
+      });
+
+      const nowYield = performance.now();
+      if (nowYield - lastYieldMs >= 25) {
+        lastYieldMs = nowYield;
+        await new Promise((r) => setTimeout(r, 0));
+      }
+    }
+
+    onProgress?.({ phase: "muxing", frame: totalFrames, totalFrames, pct: 100, etaSec: 0 });
+    gif.finish();
+    const blob = new Blob([gif.bytes()], { type: "image/gif" });
+    return {
+      blob,
+      ext: "gif",
+      width: encodedWidth,
+      height: encodedHeight,
+      frames: totalFrames,
+      fps,
+      codec: "gif",
+      audioIncluded: false,
+      audioNote: "GIF has no audio",
+    };
+  } finally {
     videoMeta.video.muted = prevMuted;
     await seekVideo(videoMeta.video, prevTime);
   }
