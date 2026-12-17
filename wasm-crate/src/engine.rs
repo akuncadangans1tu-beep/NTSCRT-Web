@@ -1298,6 +1298,16 @@ impl WebEngine {
                             ),
                         };
                         self.digital_renderer = DigitalVideoRenderer::new();
+                        // Upstream sends re-runs longer than 6 captures to a background
+                        // thread (DIGITAL_BACKGROUND_ABOVE); wasm has none, so cap the
+                        // synchronous re-run here. Without the cap a high Frame index
+                        // (e.g. left over from a video export) makes every Digital
+                        // render re-code up to `keyframe_every` captures on the main
+                        // thread: changing a preset then freezes the tab and the whole
+                        // browser. Past the cap the stage codes only this capture,
+                        // exactly like upstream's interim preview. Stills at Frame 0
+                        // stay on the full exact path (re-run length 0 <= 6).
+                        self.digital_renderer.defer_rerun_above = Some(6);
                         self.digital_renderer.process(
                             frame as i64,
                             &mut processed_img.rgba,
