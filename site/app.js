@@ -292,7 +292,7 @@ function pickShaderFallbackOrder(excludeId) {
 }
 
 async function ensureShaderLoaded(id, opts = {}) {
-  const { allowCompatFallback = false } = opts;
+  const { allowCompatFallback = false, silentError = false } = opts;
   if (!id || !state.session || state.sessionPoisoned || state.exporting) return false;
   try {
     if (state.session.loaded_shader_id() === id) return true;
@@ -303,10 +303,13 @@ async function ensureShaderLoaded(id, opts = {}) {
   }
   const entry = state.shaderManifest?.shaders?.find((s) => s.id === id);
   if (!entry || entry.status !== "ok" || !entry.file) {
-    showError(
-      "CRT Shader Unavailable",
-      `Shader '${id}' was not packed cleanly in CI (${entry?.error || "missing from manifest"}). Disable CRT or pick another shader.`,
-    );
+    state.lastShaderError = `missing from manifest (${entry?.error || "unavailable"})`;
+    if (!silentError) {
+      showError(
+        "CRT Shader Unavailable",
+        `Shader '${id}' was not packed cleanly in CI (${entry?.error || "missing from manifest"}). Disable CRT or pick another shader.`,
+      );
+    }
     return false;
   }
   state.loadingShader = id;
@@ -326,6 +329,7 @@ async function ensureShaderLoaded(id, opts = {}) {
     state.lastConsolePanic = null;
     const metaJson = state.session.load_shader_pack(id, bytes);
     state.shaderParamsMeta[id] = JSON.parse(metaJson);
+    state.lastShaderError = null;
     state.loadingShader = null;
     clearError();
     if (state.activeTab === "shader") renderInspector();
@@ -333,6 +337,7 @@ async function ensureShaderLoaded(id, opts = {}) {
     return true;
   } catch (err) {
     state.loadingShader = null;
+    state.lastShaderError = String(err);
     recordSessionFailure(`load_shader_pack(${id})`, err);
     // Never retry additional shader loads against a poisoned WASM RefCell.
     if (state.sessionPoisoned) {
@@ -340,27 +345,32 @@ async function ensureShaderLoaded(id, opts = {}) {
       return false;
     }
     if (allowCompatFallback && state.adapterInfo?.mode === "webgl2-compat") {
+      const failures = [`${id}: ${String(err).slice(0, 260)}`];
       for (const alt of pickShaderFallbackOrder(id)) {
-        const ok = await ensureShaderLoaded(alt, { allowCompatFallback: false });
+        const ok = await ensureShaderLoaded(alt, { allowCompatFallback: false, silentError: true });
         if (ok) {
           state.config.shader.preset = alt;
           if (state.activeTab === "shader") renderInspector();
           showNotice(
-            `WebGL2 + CPU compatibility mode active (no Chrome flags needed). Shader '${id}' exceeded WebGL2 limits, switched to '${alt}'.`,
+            `WebGL2 + CPU compatibility mode active (no Chrome flags needed). Shader '${id}' failed on WebGL2, switched to '${alt}'.`,
           );
           return true;
         }
         if (state.sessionPoisoned) return false;
+        if (state.lastShaderError) failures.push(`${alt}: ${state.lastShaderError.slice(0, 220)}`);
       }
       state.config.shader.enabled = false;
       if (state.activeTab === "shader") renderInspector();
-      showNotice(
-        `WebGL2 + CPU compatibility mode active (no Chrome flags needed). CRT shaders failed to compile on this GPU, so CRT was turned off — Crop, Digital, NTSC, Downscale, VCR, and Glitch remain 100% real NTSCRT.`,
+      showError(
+        "CRT Shaders Unavailable on WebGL2",
+        `Crop, Digital, NTSC, Downscale, VCR, and Glitch work 100% natively (CRT turned off). Root cause: ${failures[0]}`,
       );
       scheduleRender();
       return false;
     }
-    showError("CRT Shader Load Failed", String(err));
+    if (!silentError) {
+      showError("CRT Shader Load Failed", String(err));
+    }
     return false;
   }
 }

@@ -557,8 +557,12 @@ impl WebEngine {
             device.on_uncaptured_error(Arc::new(move |err: wgpu::Error| {
                 let msg = format!("{err}");
                 web_sys::console::error_1(&wasm_bindgen::JsValue::from_str(&format!("[{tag}] {msg}")));
+                // Keep the FIRST root-cause error (e.g. shader/pipeline creation)
+                // instead of overwriting it with cascading `set_pipeline ... is invalid` errors.
                 if let Ok(mut guard) = err_slot.lock() {
-                    *guard = Some(msg);
+                    if guard.is_none() {
+                        *guard = Some(msg);
+                    }
                 }
             }));
         }
@@ -795,6 +799,7 @@ impl WebEngine {
     }
 
     pub fn load_shader_pack(&mut self, id: String, bytes: &[u8]) -> Result<Vec<ShaderParamMeta>> {
+        self.clear_gpu_error();
         let pack: ShaderPresetPack =
             rmp_serde::from_slice(bytes).map_err(|e| anyhow!("decode {id}.wgsl.slangpkg: {e}"))?;
         let (defaults, params_meta) = extract_pack_params(&pack, &id);
@@ -814,13 +819,23 @@ impl WebEngine {
             }),
         )
         .map_err(|e| {
+            self.chain = None;
             if self.backend_kind == BackendKind::WebGl2Compat {
-                anyhow!("CRT shader '{id}' failed to compile on WebGL2 ({e}). Try a lighter shader (CRT Sim, CRT Easymode, CRT Aperture, CRT Hyllian) or turn CRT off.")
+                anyhow!("CRT shader '{id}' failed to compile on WebGL2 ({e}). Try a lighter shader or turn CRT off.")
             } else {
                 anyhow!("load CRT shader '{id}': {e}")
             }
         })?;
         self.queue.submit([cmd.finish()]);
+
+        // Catch validation errors raised during `create_shader_module` /
+        // `create_render_pipeline` right away instead of keeping an invalid
+        // pipeline that later fails with `set_pipeline ... is invalid`.
+        if let Some(err) = self.take_gpu_error() {
+            self.chain = None;
+            let label = if self.backend_kind == BackendKind::WebGl2Compat { "WebGL2" } else { "WebGPU" };
+            return Err(anyhow!("CRT shader '{id}' failed {label} pipeline validation: {err}"));
+        }
 
         chain.parameters().update_parameters(|map| {
             for (k, v) in &defaults {
