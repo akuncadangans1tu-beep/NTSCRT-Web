@@ -809,7 +809,7 @@ impl WebEngine {
             &mut cmd,
             Some(&FilterChainOptionsWgpu {
                 enable_cache: false,
-                force_no_mipmaps: false,
+                force_no_mipmaps: self.backend_kind == BackendKind::WebGl2Compat,
                 adapter_info: None,
             }),
         )

@@ -31,9 +31,61 @@ const state = {
   shaderPacksCache: {},
   loadingShader: null,
   renderQueued: false,
+  exporting: false,
+  sessionPoisoned: false,
+  currentStep: "init",
+  failedStep: null,
+  lastRustError: null,
   config: null,
   adapterInfo: null,
 };
+
+// Capture the first Rust panic / WebGL2 / unhandled error so the UI banner can
+// show the real root cause instead of a later `recursive use of an object` error.
+const _origConsoleError = console.error.bind(console);
+console.error = (...args) => {
+  const joined = args.map((a) => (a instanceof Error ? a.stack || a.message : String(a))).join(" ");
+  if (
+    !state.lastRustError &&
+    /panicked|unreachable|out of bounds|wgpu|webgl|ntscrt-web|validation|invalid/i.test(joined)
+  ) {
+    state.lastRustError = joined.slice(0, 600);
+  }
+  _origConsoleError(...args);
+};
+window.addEventListener("error", (ev) => {
+  if (!state.lastRustError && ev.message) {
+    state.lastRustError = String(ev.message).slice(0, 600);
+  }
+});
+window.addEventListener("unhandledrejection", (ev) => {
+  if (!state.lastRustError && ev.reason) {
+    state.lastRustError = String(ev.reason).slice(0, 600);
+  }
+});
+
+function isWasmPoisonError(err) {
+  const s = String(err || "");
+  return /recursive use of an object|RuntimeError:\s*unreachable|unreachable executed|panicked at/i.test(s);
+}
+
+function recordSessionFailure(step, err) {
+  const msg = String(err || "");
+  if (!state.failedStep) state.failedStep = step;
+  if (!state.lastRustError && !/recursive use of an object/i.test(msg)) {
+    state.lastRustError = msg.slice(0, 600);
+  }
+  if (isWasmPoisonError(err)) {
+    state.sessionPoisoned = true;
+  }
+}
+
+function formatPoisonBanner(fallbackMsg) {
+  const where = state.failedStep ? `Failed during: ${state.failedStep}. ` : "";
+  const cause = state.lastRustError || fallbackMsg;
+  const safeUrl = `${location.pathname}?nocrt=1`;
+  return `${where}${cause} — Refresh the page to reset WASM (or open ${safeUrl} to boot with CRT off and test Crop/Digital/NTSC/Downscale/VCR/Glitch).`;
+}
 
 function makeDefaultConfig(meta) {
   return {
@@ -57,6 +109,7 @@ function showError(title, message) {
 }
 
 function clearError() {
+  if (state.sessionPoisoned) return;
   $("error-banner").hidden = true;
 }
 
@@ -157,25 +210,40 @@ function buildRenderPayload() {
 }
 
 function renderNow() {
-  if (!state.session || !state.config) return;
+  if (!state.session || !state.config || state.sessionPoisoned || state.exporting) return;
   // Wait briefly if the requested CRT shader pack is still downloading/compiling.
   if (state.config.shader.enabled && state.config.shader.preset) {
-    if (state.session.loaded_shader_id() !== state.config.shader.preset) {
+    let loadedId = null;
+    try {
+      state.currentStep = "loaded_shader_id";
+      loadedId = state.session.loaded_shader_id();
+    } catch (err) {
+      recordSessionFailure(state.currentStep, err);
+      showError("Runtime Poisoned", formatPoisonBanner(String(err)));
+      return;
+    }
+    if (loadedId !== state.config.shader.preset) {
       if (!state.loadingShader) {
-        ensureShaderLoaded(state.config.shader.preset);
+        ensureShaderLoaded(state.config.shader.preset, { allowCompatFallback: true });
       }
       return;
     }
   }
   syncCanvasSize();
   try {
+    state.currentStep = `render(${state.config.shader.enabled ? state.config.shader.preset : "nocrt"})`;
     const json = state.session.render(JSON.stringify(buildRenderPayload()));
     const stats = JSON.parse(json);
     state.croppedSize = { width: stats.cropped_width, height: stats.cropped_height };
     clearError();
     updatePipelineStrip(stats);
   } catch (err) {
-    showError("Render Error", String(err));
+    recordSessionFailure(state.currentStep, err);
+    if (state.sessionPoisoned) {
+      showError("Render Panic (WASM Reset Needed)", formatPoisonBanner(String(err)));
+    } else {
+      showError("Render Error", String(err));
+    }
   }
 }
 
@@ -186,6 +254,14 @@ function availableShaderIds() {
 
 function pickInitialShader() {
   const ok = availableShaderIds();
+  const qp = new URLSearchParams(location.search);
+  const forced = qp.get("shader");
+  if (forced && ok.includes(forced)) return forced;
+  if (state.adapterInfo?.mode === "webgl2-compat") {
+    for (const id of ["sim", "easymode", "aperture", "hyllian", "glow_gauss", "glow_lanczos", "royale"]) {
+      if (ok.includes(id)) return id;
+    }
+  }
   if (ok.includes("royale")) return "royale";
   if (ok.includes("easymode")) return "easymode";
   return ok[0] || null;
@@ -193,7 +269,7 @@ function pickInitialShader() {
 
 function pickShaderFallbackOrder(excludeId) {
   const ok = availableShaderIds();
-  const preferred = ["easymode", "aperture", "sim", "hyllian", "lottes", "geom", "royale"];
+  const preferred = ["sim", "easymode", "aperture", "hyllian", "glow_gauss", "glow_lanczos", "royale"];
   const ordered = [
     ...preferred.filter((id) => ok.includes(id)),
     ...ok.filter((id) => !preferred.includes(id)),
@@ -203,8 +279,14 @@ function pickShaderFallbackOrder(excludeId) {
 
 async function ensureShaderLoaded(id, opts = {}) {
   const { allowCompatFallback = false } = opts;
-  if (!id || !state.session) return false;
-  if (state.session.loaded_shader_id() === id) return true;
+  if (!id || !state.session || state.sessionPoisoned || state.exporting) return false;
+  try {
+    if (state.session.loaded_shader_id() === id) return true;
+  } catch (err) {
+    recordSessionFailure("loaded_shader_id", err);
+    showError("Runtime Poisoned", formatPoisonBanner(String(err)));
+    return false;
+  }
   const entry = state.shaderManifest?.shaders?.find((s) => s.id === id);
   if (!entry || entry.status !== "ok" || !entry.file) {
     showError(
@@ -222,6 +304,11 @@ async function ensureShaderLoaded(id, opts = {}) {
       bytes = new Uint8Array(await resp.arrayBuffer());
       state.shaderPacksCache[id] = bytes;
     }
+    if (state.sessionPoisoned || state.exporting) {
+      state.loadingShader = null;
+      return false;
+    }
+    state.currentStep = `load_shader_pack(${id})`;
     const metaJson = state.session.load_shader_pack(id, bytes);
     state.shaderParamsMeta[id] = JSON.parse(metaJson);
     state.loadingShader = null;
@@ -231,6 +318,12 @@ async function ensureShaderLoaded(id, opts = {}) {
     return true;
   } catch (err) {
     state.loadingShader = null;
+    recordSessionFailure(`load_shader_pack(${id})`, err);
+    // Never retry additional shader loads against a poisoned WASM RefCell.
+    if (state.sessionPoisoned) {
+      showError("CRT Shader Panic (WASM Reset Needed)", formatPoisonBanner(String(err)));
+      return false;
+    }
     if (allowCompatFallback && state.adapterInfo?.mode === "webgl2-compat") {
       for (const alt of pickShaderFallbackOrder(id)) {
         const ok = await ensureShaderLoaded(alt, { allowCompatFallback: false });
@@ -242,6 +335,7 @@ async function ensureShaderLoaded(id, opts = {}) {
           );
           return true;
         }
+        if (state.sessionPoisoned) return false;
       }
       state.config.shader.enabled = false;
       if (state.activeTab === "shader") renderInspector();
@@ -1135,14 +1229,28 @@ function renderInspector() {
 function loadSourcePattern(idx) {
   const pat = generatePattern(idx, 960, 720);
   state.sourceSize = { width: pat.width, height: pat.height };
-  if (state.session) {
-    state.session.set_source_rgba(pat.width, pat.height, pat.rgba);
-    scheduleRender();
+  if (state.session && !state.sessionPoisoned && !state.exporting) {
+    try {
+      state.currentStep = `set_source_rgba(pattern:${idx})`;
+      state.session.set_source_rgba(pat.width, pat.height, pat.rgba);
+      scheduleRender();
+    } catch (err) {
+      recordSessionFailure(state.currentStep, err);
+      showError("Pattern Load Failed", formatPoisonBanner(String(err)));
+    }
   }
 }
 
 async function loadImageFile(file) {
   if (!file || !state.session) return;
+  if (state.sessionPoisoned) {
+    showError("WASM Session Needs Refresh", formatPoisonBanner("Earlier Rust/WebGL2 panic locked the session."));
+    return;
+  }
+  if (state.exporting) {
+    showNotice("Please wait for the current PNG export to finish before loading another image.");
+    return;
+  }
   try {
     const bitmap = await createImageBitmap(file);
     // Keep very huge mobile camera shots reasonable for CPU ntsc-rs in Stage 1.
@@ -1163,21 +1271,33 @@ async function loadImageFile(file) {
     bitmap.close?.();
     const img = ctx.getImageData(0, 0, w, h);
     state.sourceSize = { width: w, height: h };
-    state.session.set_source_rgba(w, h, new Uint8Array(img.data.buffer));
+    state.currentStep = `set_source_rgba(file:${w}x${h})`;
+    state.session.set_source_rgba(
+      w,
+      h,
+      new Uint8Array(img.data.buffer, img.data.byteOffset, img.data.byteLength),
+    );
     clearError();
     scheduleRender();
   } catch (err) {
-    showError("Image Load Failed", String(err));
+    if (isWasmPoisonError(err)) {
+      recordSessionFailure(state.currentStep, err);
+      showError("WASM Session Locked by Earlier Error", formatPoisonBanner(String(err)));
+    } else {
+      showError("Image Load Failed", String(err));
+    }
   }
 }
 
 async function exportPng() {
-  if (!state.session || !state.config) return;
+  if (!state.session || !state.config || state.sessionPoisoned || state.exporting) return;
   const btn = $("btn-export");
+  state.exporting = true;
   btn.disabled = true;
   btn.textContent = "Exporting...";
   try {
     const maxWidth = Number($("export-scale").value || 0);
+    state.currentStep = "export_rgba";
     const out = await state.session.export_rgba(JSON.stringify(buildRenderPayload()), maxWidth);
     const c = document.createElement("canvas");
     c.width = out.width;
@@ -1199,8 +1319,14 @@ async function exportPng() {
     a.remove();
     setTimeout(() => URL.revokeObjectURL(url), 4000);
   } catch (err) {
-    showError("Export Failed", String(err));
+    recordSessionFailure("export_rgba", err);
+    if (state.sessionPoisoned) {
+      showError("Export Panic (WASM Reset Needed)", formatPoisonBanner(String(err)));
+    } else {
+      showError("Export Failed", String(err));
+    }
   } finally {
+    state.exporting = false;
     btn.disabled = false;
     btn.textContent = "Export PNG";
   }
@@ -1392,11 +1518,21 @@ async function boot() {
     $("info-sha").textContent = state.meta.ntscrt_sha.slice(0, 12);
 
     state.config = makeDefaultConfig(state.meta);
-    state.config.shader.preset = pickInitialShader();
+    const qp = new URLSearchParams(location.search);
+    const safeNoCrt = qp.get("nocrt") === "1";
 
     setLoading(true, "Initializing graphics & NTSCRT pipelines (WebGPU or WebGL2 + CPU)...");
+    state.currentStep = "NtScrtSession.create";
     state.session = await wasmMod.NtScrtSession.create("ntscrt-canvas");
     state.adapterInfo = JSON.parse(state.session.adapter_info_json());
+
+    // Pick default shader AFTER adapter mode is known (lightest real shader on WebGL2).
+    if (safeNoCrt) {
+      state.config.shader.enabled = false;
+      state.config.shader.preset = null;
+    } else {
+      state.config.shader.preset = pickInitialShader();
+    }
 
     const badge = $("backend-badge");
     if (badge) {
@@ -1408,9 +1544,13 @@ async function boot() {
             : "WEBGPU · WASM";
     }
 
-    if (state.adapterInfo.mode === "webgl2-compat") {
+    if (safeNoCrt) {
       showNotice(
-        `Compatibility mode active: WebGL2 (${state.adapterInfo.name}) + CPU WASM — 100% real NTSCRT math, no browser flags needed. Keep Downscale at 256–320 px for faster previews.`,
+        `Safe Mode (?nocrt=1): CRT shaders disabled on boot. Crop, Digital, NTSC, Downscale, VCR, and Glitch remain 100% real NTSCRT on ${state.adapterInfo.mode}.`,
+      );
+    } else if (state.adapterInfo.mode === "webgl2-compat") {
+      showNotice(
+        `Compatibility mode active: WebGL2 (${state.adapterInfo.name}) + CPU WASM — 100% real NTSCRT math, no browser flags needed. Starting with '${state.config.shader.preset || "none"}' for best WebGL2 stability; keep Downscale at 256–320 px for faster previews.`,
       );
     } else if (state.adapterInfo.device_type === "Cpu" || state.adapterInfo.mode === "webgpu-software") {
       showNotice(
@@ -1423,7 +1563,7 @@ async function boot() {
     renderInspector();
 
     const initialShader = state.config.shader.preset;
-    if (initialShader) {
+    if (state.config.shader.enabled && initialShader) {
       setLoading(true, `Loading CRT shader pack (${initialShader})...`);
       await ensureShaderLoaded(initialShader, { allowCompatFallback: true });
     }
