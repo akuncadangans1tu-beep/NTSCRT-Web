@@ -272,9 +272,10 @@ fn make_texture(
     usage: wgpu::TextureUsages,
     label: &str,
 ) -> wgpu::Texture {
+    let (w, h) = size;
     device.create_texture(&wgpu::TextureDescriptor {
         label: Some(label),
-        size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+        size: wgpu::Extent3d { width: w.max(1), height: h.max(1), depth_or_array_layers: 1 },
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
@@ -284,140 +285,108 @@ fn make_texture(
     })
 }
 
+fn apply_ntsc_inplace(image: &mut Image, settings_json: &str, frame: usize) -> Result<()> {
+    let full: NtscEffectFullSettings = SettingsList::<NtscEffectFullSettings>::new()
+        .from_json(settings_json)
+        .map_err(|e| anyhow!("ntsc settings: {e}"))?;
+    let effect: NtscEffect = (&full).into();
+    let (w, h) = (image.width as usize, image.height as usize);
+    let field = effect.use_field.to_yiq_field(frame);
+    let mut yiq = vec![0f32; YiqView::buf_length_for((w, h), field)];
+    let mut view = YiqView::from_parts(&mut yiq, (w, h), field);
+    let blit = BlitInfo::from_full_frame(w, h, w * 4);
+    view.set_from_strided_buffer::<Rgbx, u8, _>(&mut image.rgba, blit, ());
+    effect.apply_effect_to_yiq(&mut view, frame, [1.0, 1.0]);
+    view.write_to_strided_buffer::<Rgbx, u8, _>(&mut image.rgba, blit, DeinterlaceMode::Bob, ());
+    Ok(())
+}
+
 fn parse_crop(cfg: Option<&CropConfig>) -> Option<Crop> {
-    let c = cfg?;
-    if !c.enabled {
+    let cfg = cfg?;
+    if !cfg.enabled {
         return None;
     }
-    let ratio = c.ratio.as_deref().and_then(Ratio::from_raw).unwrap_or(Ratio::FourThree);
-    Some(Crop {
-        ratio,
-        x: c.x.unwrap_or(0.5),
-        y: c.y.unwrap_or(0.5),
-        scale: c.scale.unwrap_or(1.0),
-    })
+    let ratio = cfg.ratio.as_deref().and_then(Ratio::from_label).unwrap_or(Ratio::new(4, 3));
+    let mut c = Crop::new(ratio);
+    c.x = cfg.x.unwrap_or(0.5).clamp(0.0, 1.0);
+    c.y = cfg.y.unwrap_or(0.5).clamp(0.0, 1.0);
+    c.scale = cfg.scale.unwrap_or(1.0).clamp(1.0, 8.0);
+    Some(c)
 }
 
-fn parse_digital(cfg: Option<&DigitalConfig>, version: i64) -> Option<DigitalSettings> {
-    let d = cfg?;
-    if !d.enabled {
+fn parse_downscale(cfg: Option<&DownscaleConfig>, source: (u32, u32), one_field: bool) -> Option<DownscaleSpec> {
+    let cfg = cfg?;
+    if !cfg.enabled {
         return None;
     }
-    let mut settings = DigitalSettings::starting();
-    if let Some(vals) = &d.values {
-        for (k, v) in vals {
-            if v.is_finite() {
-                settings.values.insert(k.clone(), *v);
-            }
-        }
-    }
-    settings.settle(version);
-    Some(settings)
-}
-
-fn parse_downscale(
-    cfg: Option<&DownscaleConfig>,
-    cropped_size: (u32, u32),
-    one_field: bool,
-) -> Option<DownscaleSpec> {
-    let d = cfg?;
-    if !d.enabled {
-        return None;
-    }
-    let width = d.width.unwrap_or(320);
-    let method = d
+    let width = cfg.width.unwrap_or(320);
+    let method = cfg
         .method
         .as_deref()
         .and_then(DownscaleMethod::from_raw)
         .unwrap_or(DownscaleMethod::Area);
-    let mut spec = DownscaleSpec::for_width(width, cropped_size, method);
-    if one_field {
-        spec.line_height = 2;
-        spec.height = (spec.height / 2).max(16);
+    let spec = DownscaleSpec::for_width(width, source, method);
+    Some(if one_field { spec.one_field() } else { spec })
+}
+
+fn parse_digital(cfg: Option<&DigitalConfig>, version: i64) -> Option<DigitalSettings> {
+    let cfg = cfg?;
+    if !cfg.enabled {
+        return None;
     }
-    Some(spec)
+    let raw = cfg.values.clone().unwrap_or_default();
+    let migrated = DigitalSettings::migrated(&raw, version);
+    Some(DigitalSettings::new(migrated))
 }
 
 fn parse_glitch(cfg: Option<&GlitchConfig>, version: i64) -> Option<(GlitchSettings, f64)> {
-    let g = cfg?;
-    if !g.enabled {
+    let cfg = cfg?;
+    if !cfg.enabled {
         return None;
     }
-    let mut settings = GlitchSettings::default();
-    if let Some(vals) = &g.values {
-        for (k, v) in vals {
-            if v.is_finite() {
-                settings.values.insert(k.clone(), *v);
-            }
-        }
-    }
-    settings.settle(version);
-    let time = g.time.unwrap_or(0.0).max(0.0);
-    Some((settings, time))
+    let raw = cfg.values.clone().unwrap_or_default();
+    let upgraded = GlitchSettings::upgraded(&raw, version);
+    let migrated = GlitchSettings::migrated(&upgraded);
+    let s = GlitchSettings::from_values(migrated.iter().map(|(k, v)| (k, *v)));
+    Some((s, cfg.time.unwrap_or(0.0)))
 }
 
-/// Apply `ntsc-rs` directly onto an RGBA8 buffer in place using NTSCRT's exact
-/// `BlitInfo` / `YiqView` / `NtscEffect` API.
-fn apply_ntsc_inplace(image: &mut Image, json: &str, frame: usize) -> Result<()> {
-    let full: NtscEffectFullSettings = SettingsList::<NtscEffectFullSettings>::default()
-        .from_json(json)
-        .map_err(|e| anyhow!("invalid ntsc-rs settings JSON: {e}"))?;
-    let effect: NtscEffect = full.into();
-    let (w, h) = (image.width as usize, image.height as usize);
-    let row_bytes = w * 4;
-    let blit = BlitInfo {
-        rect: ntsc_rs::yiq_fielding::Rect::new(0, 0, h, w),
-        destination: (0, 0),
-        row_bytes,
-        other_buffer_height: h,
-        alpha_premultiplied: false,
-    };
-    let mut yiq = vec![0.0_f32; YiqView::buf_length_for((w, h), effect.use_field)];
-    let mut view = YiqView::from_parts(&mut yiq, (w, h), effect.use_field);
-    view.set_from_strided_buffer::<Rgbx, u8, _>(&image.rgba, blit, ());
-    effect.apply_effect_to_yiq(&mut view, frame, [1.0, 1.0]);
-    view.write_to_strided_buffer::<Rgbx, u8, _>(
-        &mut image.rgba,
-        blit,
-        DeinterlaceMode::Bob,
-        (),
-    );
-    Ok(())
-}
-
-/// Extract runtime shader parameter metadata + NTSCRT's exact default values
-/// (matching `port/engine/src/lib.rs::load_shader_pack`).
-fn extract_pack_params(pack: &ShaderPresetPack, id: &str) -> (HashMap<String, f32>, Vec<ShaderParamMeta>) {
-    let mut by_name: HashMap<String, ShaderParamMeta> = HashMap::new();
+fn extract_pack_params(pack: &ShaderPresetPack, shader_id: &str) -> (HashMap<String, f32>, Vec<ShaderParamMeta>) {
+    // Collect unique parameter declarations in pass order, matching RuntimeParameters::new.
     let mut order: Vec<String> = Vec::new();
+    let mut by_name: HashMap<String, ShaderParamMeta> = HashMap::new();
     for pass in &pack.passes {
-        for p in &pass.data.parameters {
-            let name = p.name.to_string();
-            if !by_name.contains_key(&name) {
-                order.push(name.clone());
+        let mut names: Vec<_> = pass.data.parameters.keys().collect();
+        names.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+        for name in names {
+            let p = &pass.data.parameters[name];
+            let key = name.as_str().to_string();
+            if !by_name.contains_key(&key) {
+                order.push(key.clone());
                 by_name.insert(
-                    name.clone(),
+                    key.clone(),
                     ShaderParamMeta {
-                        name,
+                        name: key,
                         description: p.description.clone(),
                         initial: p.initial,
-                        min: p.minimum,
-                        max: p.maximum,
+                        minimum: p.minimum,
+                        maximum: p.maximum,
                         step: p.step,
                     },
                 );
             }
         }
     }
-    for param in &pack.parameters {
-        let name = param.name.to_string();
-        if let Some(m) = by_name.get_mut(&name) {
-            m.initial = param.value;
+    // slangp preset overrides take precedence.
+    for meta in &pack.parameters {
+        if let Some(entry) = by_name.get_mut(meta.name.as_str()) {
+            entry.initial = meta.value;
         }
     }
-    for (k, v) in app_shader_defaults(id) {
-        if let Some(m) = by_name.get_mut(k) {
-            m.initial = v;
+    // NTSCRT's own house defaults (glow_gauss / glow_lanczos).
+    for (k, v) in app_shader_defaults(shader_id) {
+        if let Some(entry) = by_name.get_mut(&k) {
+            entry.initial = v;
         }
     }
     let defaults: HashMap<String, f32> = by_name.iter().map(|(k, v)| (k.clone(), v.initial)).collect();
