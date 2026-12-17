@@ -2360,7 +2360,7 @@ impl WebEngine {
         };
         let frame = match acquired {
             Ok(t) => t,
-            first_err => {
+            Err(first_err) => {
                 // Self-heal: a dead or browser-invalidated swapchain (common
                 // after mobile blur/visibility reclaim) — reconfigure once and
                 // retry before giving up with an error banner.
