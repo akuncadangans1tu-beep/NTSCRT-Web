@@ -1690,6 +1690,7 @@ async function loadVideoFile(file) {
         `Video loaded (${meta.width}×${meta.height}, ${formatTime(meta.duration)}). Space = Play/Pause, ←/→ = Step frame, [ / ] = Trim, Export Video = offline frame-by-frame render.`,
       );
     }
+    state.session.reset_digital_state?.();
     pushCurrentVideoFrame(false);
   } catch (err) {
     clearVideoMode();
@@ -1876,6 +1877,7 @@ function loadSourcePattern(idx) {
     try {
       state.currentStep = `set_source_rgba(pattern:${idx})`;
       state.session.set_source_rgba(pat.width, pat.height, pat.rgba);
+      state.session.reset_digital_state?.();
       scheduleRender();
     } catch (err) {
       recordSessionFailure(state.currentStep, err);
@@ -1921,6 +1923,7 @@ async function loadImageFile(file) {
       h,
       new Uint8Array(img.data.buffer, img.data.byteOffset, img.data.byteLength),
     );
+    state.session.reset_digital_state?.();
     clearError();
     scheduleRender();
   } catch (err) {
