@@ -311,6 +311,7 @@ function renderNow(opts = {}) {
   try {
     state.currentStep = `render(${state.config.shader.enabled ? state.config.shader.preset : "nocrt"})`;
     const json = state.session.render(JSON.stringify(buildRenderPayload()));
+    updateChromaMeter();
     const stats = JSON.parse(json);
     state.croppedSize = { width: stats.cropped_width, height: stats.cropped_height };
     clearError();
@@ -972,7 +973,20 @@ function renderNtscTab(root) {
   dbg.className = "ntsc-debug";
   const g = (k) => String(n.settings[k] ?? "-");
   dbg.textContent = `NTSC live: enabled=${n.enabled === true} · vhs=${g("vhs_settings")} · tape=${g("vhs_tape_speed")} · loss=${g("vhs_chroma_loss")} · useField=${g("use_field")} · bandwidth=${g("bandwidth_scale")} · demod=${g("chroma_demodulation")} · lowpass=${g("chroma_lowpass_in")}/${g("chroma_lowpass_out")} · filter=${g("filter_type")} · phase=${g("video_scanline_phase_shift_offset")} · snow=${g("snow_intensity")} · lumaNoise=${g("luma_noise")} · chromaNoise=${g("chroma_noise")}`;
+  const meterSpan = document.createElement("span");
+  meterSpan.id = "ntsc-debug-meter";
+  dbg.appendChild(meterSpan);
   root.appendChild(dbg);
+  updateChromaMeter();
+}
+
+function updateChromaMeter() {
+  const el = document.getElementById("ntsc-debug-meter");
+  if (!el || !state.session) return;
+  try {
+    const v = state.session.ntsc_chroma_meter?.();
+    if (typeof v === "number" && v >= 0) el.textContent = ` · out-chroma=${v.toFixed(1)}`;
+  } catch { /* older wasm without the meter */ }
 }
 
 function renderGlitchParamControl(p, values) {

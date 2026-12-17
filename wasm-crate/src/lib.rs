@@ -64,6 +64,12 @@ impl NtScrtSession {
         self.engine.loaded_shader_id().map(str::to_string)
     }
 
+    /// Mean chroma span (max-min per pixel, 0..255) of the last CPU-processed
+    /// frame; -1 until the first render. ~0 = the NTSC stage output is grayscale.
+    pub fn ntsc_chroma_meter(&self) -> f64 {
+        self.engine.ntsc_chroma_meter()
+    }
+
     /// Execute the full pipeline and present directly to the WebGPU `<canvas>`.
     pub fn render(&mut self, config_json: &str) -> Result<String, JsValue> {
         let cfg: RenderConfig = serde_json::from_str(config_json)
