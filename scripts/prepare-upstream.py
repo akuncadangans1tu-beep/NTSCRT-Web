@@ -437,10 +437,39 @@ def build_web_engine() -> None:
     print(f"Prepared {WEB_ENGINE_DIR} with {len(ENGINE_FILES)} real upstream files.")
 
 
+def patch_librashader_samplers(text: str) -> str:
+    # WebGL2 (glow 0.17 / wgpu-hal gles) panics in `sampler_parameter_f32_slice`
+    # when `border_color` is `Some(...)`, even after `address_mode` was already
+    # downgraded from ClampToBorder to ClampToEdge! Only set `border_color` when
+    # `address_mode == AddressMode::ClampToBorder`.
+    old = "border_color: Some(SamplerBorderColor::TransparentBlack),"
+    new = (
+        "border_color: if address_mode == AddressMode::ClampToBorder { "
+        "Some(SamplerBorderColor::TransparentBlack) } else { None },"
+    )
+    if new in text:
+        return text
+    if old not in text:
+        raise RuntimeError(f"Expected snippet not found in librashader samplers.rs: {old}")
+    return text.replace(old, new, 1)
+
+
+def patch_librashader() -> None:
+    samplers_rs = LIBRASHADER_DIR / "librashader-runtime-wgpu" / "src" / "samplers.rs"
+    text = samplers_rs.read_text(encoding="utf-8")
+    patched = patch_librashader_samplers(text)
+    if patched != text:
+        samplers_rs.write_text(patched, encoding="utf-8")
+        print(f"Patched {samplers_rs} (WebGL2 border_color guard)")
+    else:
+        print(f"{samplers_rs} already patched")
+
+
 def main() -> int:
     UPSTREAM.mkdir(parents=True, exist_ok=True)
     clone_ntscrt()
     clone_librashader()
+    patch_librashader()
     build_web_engine()
     return 0
 
