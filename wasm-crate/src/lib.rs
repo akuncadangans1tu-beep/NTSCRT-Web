@@ -50,6 +50,12 @@ impl NtScrtSession {
             .map_err(|e| JsValue::from_str(&format!("{e:#}")))
     }
 
+    /// Restart the Digital stage's inter-frame stream; call when a NEW source
+    /// asset is loaded (never per video frame).
+    pub fn reset_digital_state(&mut self) {
+        self.engine.reset_digital_state();
+    }
+
     /// Load a prepacked `.wgsl.slangpkg` CRT shader pack and return its parameter
     /// metadata JSON (matching `ShaderPresetPack.passes` + `slangp` + NTSCRT defaults).
     pub fn load_shader_pack(&mut self, id: String, bytes: &[u8]) -> Result<String, JsValue> {

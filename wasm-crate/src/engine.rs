@@ -281,6 +281,9 @@ pub struct WebEngine {
 
     glitch_renderer: GlitchRenderer,
     digital_renderer: DigitalVideoRenderer,
+    /// Crop config of the last Digital run: a pan/zoom/ratio change re-crops
+    /// the pixels feeding the stage, so the persisted stream must restart.
+    digital_crop_key: String,
 
     // Loaded CRT shader pack (`librashader-runtime-wgpu` WGPU/WGSL).
     chain: Option<LoadedChain>,
@@ -880,6 +883,7 @@ impl WebEngine {
             cpu_scratch: cpu_compute::CpuScratch::default(),
             glitch_renderer: GlitchRenderer::default(),
             digital_renderer: DigitalVideoRenderer::new(),
+            digital_crop_key: String::new(),
             chain: None,
             source_id: 0,
             source: None,
@@ -933,6 +937,13 @@ impl WebEngine {
         self.prepared = None;
         self.compat_cache = None;
         Ok(())
+    }
+
+    /// Restart the Digital stage's persisted inter-frame stream. JS calls this
+    /// when the source ASSET changes (new image / pattern / video file); the
+    /// per-frame video uploads must NOT call it so codec history carries over.
+    pub fn reset_digital_state(&mut self) {
+        self.digital_renderer = DigitalVideoRenderer::new();
     }
 
     pub fn load_shader_pack(&mut self, id: String, bytes: &[u8]) -> Result<Vec<ShaderParamMeta>> {
@@ -1297,7 +1308,17 @@ impl WebEngine {
                                 (processed_img.width as usize).min(1280),
                             ),
                         };
-                        self.digital_renderer = DigitalVideoRenderer::new();
+                        // Persist the Digital stream across renders (inter-frame
+                        // codec state — smear/datamosh history — like upstream's
+                        // one renderer per consumer). Restart only when the pixels
+                        // feeding the stage change identity: JS calls
+                        // reset_digital_state() on a new asset, and a crop
+                        // pan/zoom/ratio change shows up as a new crop_key.
+                        // Per-frame video uploads keep the stream alive.
+                        if self.digital_crop_key != key.crop_key {
+                            self.digital_renderer = DigitalVideoRenderer::new();
+                            self.digital_crop_key = key.crop_key.clone();
+                        }
                         // Upstream sends re-runs longer than 6 captures to a background
                         // thread (DIGITAL_BACKGROUND_ABOVE); wasm has none, so cap the
                         // synchronous re-run here. Without the cap a high Frame index
