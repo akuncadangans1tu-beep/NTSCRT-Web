@@ -353,6 +353,8 @@ pub struct WebEngine {
     tex_shader_in: TexSlot,
     tex_crt_out: TexSlot,
     export_read_buf: Option<(u64, wgpu::Buffer)>,
+    /// Surface-sized readback buffer for the CPU-mirror present fallback.
+    mirror_read_buf: Option<(u64, wgpu::Buffer)>,
     yiq_scratch: Vec<f32>,
     cpu_scratch: cpu_compute::CpuScratch,
 
@@ -971,6 +973,7 @@ impl WebEngine {
             tex_shader_in: TexSlot::default(),
             tex_crt_out: TexSlot::default(),
             export_read_buf: None,
+            mirror_read_buf: None,
             yiq_scratch: Vec::new(),
             cpu_scratch: cpu_compute::CpuScratch::default(),
             glitch_renderer: GlitchRenderer::default(),
@@ -2467,6 +2470,189 @@ impl WebEngine {
         stats.surface_w = self.surface_size.0;
         stats.surface_h = self.surface_size.1;
         Ok(stats)
+    }
+
+    /// Preview present fallback for browsers whose GPU canvas swapchain never
+    /// composites (seen on Android WebGPU: renders succeed, canvas stays
+    /// black). Runs the exact same pipeline + blit (aspect fit, compare
+    /// split, teal edge frame) into an offscreen surface-sized texture and
+    /// reads the pixels back for a 2D canvas.
+    pub async fn render_mirror(&mut self, cfg: &RenderConfig) -> Result<(RenderStats, u32, u32, Vec<u8>)> {
+        self.clear_gpu_error();
+        let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("ntscrt mirror"),
+        });
+        let (out_val, original, mut stats) = self.encode_pipeline(&mut enc, cfg, false)?;
+        let rendered = match out_val {
+            PipelineOut::Gpu(tex) | PipelineOut::CpuReady { tex, .. } => tex,
+        };
+
+        let cw = self.surface_size.0.max(1);
+        let ch = self.surface_size.1.max(1);
+        // The blit pipeline's color target is `surface_format` (see its
+        // creation above), so the mirror target must match it exactly.
+        let target = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("mirror target"),
+            size: wgpu::Extent3d {
+                width: cw,
+                height: ch,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: self.surface_format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let target_view = target.create_view(&Default::default());
+
+        // Same blit math as render_to_canvas (fit + compare split + edge).
+        let cw_f = cw as f32;
+        let ch_f = ch as f32;
+        let iw = stats.cropped_width.max(1) as f32;
+        let ih = stats.cropped_height.max(1) as f32;
+        let canvas_aspect = cw_f / ch_f.max(1.0);
+        let img_aspect = iw / ih;
+        let (fit_x, fit_y) = if canvas_aspect > img_aspect {
+            (canvas_aspect / img_aspect, 1.0)
+        } else {
+            (1.0, img_aspect / canvas_aspect)
+        };
+        let split_x = cfg.compare_split.unwrap_or(-1.0);
+        let u_data: [f32; 8] = [
+            fit_x,
+            fit_y,
+            split_x,
+            if self.surface_linearize { 1.0 } else { 0.0 },
+            1.5 / cw_f.max(1.0),
+            1.5 / ch_f.max(1.0),
+            0.0,
+            0.0,
+        ];
+        self.queue.write_buffer(&self.blit_ubuf, 0, bytemuck::cast_slice(&u_data));
+        let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("mirror blit bg"),
+            layout: &self.blit_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&rendered.create_view(&Default::default())),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&original.create_view(&Default::default())),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&self.blit_sampler),
+                },
+                wgpu::BindGroupEntry { binding: 3, resource: self.blit_ubuf.as_entire_binding() },
+            ],
+        });
+        {
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("mirror blit pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &target_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color {
+                            r: 0.047,
+                            g: 0.047,
+                            b: 0.051,
+                            a: 1.0,
+                        }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            pass.set_pipeline(&self.blit_pipe);
+            pass.set_bind_group(0, &bg, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        self.queue.submit([enc.finish()]);
+        self.present_ok += 1;
+
+        // Read the surface-sized frame back (rows padded to 256 bytes).
+        let (w, h) = (cw, ch);
+        let row_bytes = w * 4;
+        let stride = row_bytes.div_ceil(256) * 256;
+        let need_bytes = (stride as u64) * (h as u64);
+        if !self.mirror_read_buf.as_ref().is_some_and(|(sz, _)| *sz == need_bytes) {
+            let buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("mirror readback"),
+                size: need_bytes,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            self.mirror_read_buf = Some((need_bytes, buf));
+        }
+        let read_buf = &self.mirror_read_buf.as_ref().unwrap().1;
+        let mut cenc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("ntscrt mirror copy"),
+        });
+        cenc.copy_texture_to_buffer(
+            target.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: read_buf,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(stride),
+                    rows_per_image: Some(h),
+                },
+            },
+            target.size(),
+        );
+        self.queue.submit([cenc.finish()]);
+
+        let (tx, rx) = oneshot::channel();
+        read_buf.slice(..).map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        let map_res = rx.await.map_err(|_| anyhow!("mirror readback channel cancelled"))?;
+        map_res.map_err(|e| anyhow!("GPU mirror readback failed: {e:?}"))?;
+
+        let data = read_buf
+            .slice(..)
+            .get_mapped_range()
+            .map_err(|e| anyhow!("mirror readback map failed: {e:?}"))?;
+        // Unpack rows into tight RGBA for ImageData: swap R/B when the
+        // surface is BGRA (typical on Windows/mac), and force alpha = 255 —
+        // an `opaque` composite alpha mode may leave the stored alpha
+        // undefined, which would make a 2D canvas paint nothing.
+        let swap_rb = matches!(
+            self.surface_format,
+            wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb
+        );
+        let mut rgba = Vec::with_capacity((row_bytes * h) as usize);
+        for line in data.chunks(stride as usize) {
+            let row = &line[..row_bytes as usize];
+            for px in row.chunks_exact(4) {
+                if swap_rb {
+                    rgba.extend_from_slice(&[px[2], px[1], px[0], 255]);
+                } else {
+                    rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
+                }
+            }
+        }
+        drop(data);
+        read_buf.unmap();
+
+        if let Some(err) = self.take_gpu_error() {
+            self.gpu_errors += 1;
+            return Err(anyhow!("GPU error during mirror: {err}"));
+        }
+        stats.renders = self.present_ok;
+        stats.surface_fails = self.surface_fails;
+        stats.gpu_errors = self.gpu_errors;
+        stats.surface_w = self.surface_size.0;
+        stats.surface_h = self.surface_size.1;
+        Ok((stats, w, h, rgba))
     }
 
     /// Render the exact pipeline output and return RGBA8 pixels for lossless PNG export.

@@ -87,6 +87,26 @@ git push -u origin main
   edge frame — if it is visible, the surface is presenting. Open **Info** and
   check *Renders* (must tick up), *Surface Fails*, *GPU Errors*, *Canvas
   Size*, and *Alpha Mode* to pinpoint a display-chain issue.
+- **Teal edge frame never appears (GPU canvas not compositing):** flip the
+  pill at the top-right of the preview stage from **GPU canvas** to
+  **CPU mirror**. The mirror runs the identical pipeline + blit and reads the
+  pixels back into a 2D canvas, bypassing the WebGPU/WebGL swapchain entirely
+  (slower preview, full feature parity including Compare). The choice is
+  remembered in localStorage.
+
+## Performance notes
+
+- **Video/GIF export** pipelines one frame ahead: the next frame's video
+  seek + grab runs while the current frame renders and encodes, which hides
+  most of the per-frame seek latency (the dominant export cost on mobile).
+- **GIF export** reuses its quantization palette across frames, refreshing
+  only on a sampled scene-change signal or every 15 frames, instead of
+  re-quantizing every frame.
+- The WASM build targets baseline WebAssembly SIMD
+  (`-C target-feature=+simd128` in `.cargo/config.toml`), which
+  auto-vectorizes the CPU pixel pipelines (WebGL2/CPU compat mode, export
+  readback paths) — typically 1.3–2.5× on CPU-bound stages. Browser floor:
+  Chrome 84+, Firefox 89+, Safari 16.4+.
 
 ## Third-Party Notices & Licenses
 

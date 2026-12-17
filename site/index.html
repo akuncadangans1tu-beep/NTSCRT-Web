@@ -52,6 +52,9 @@
 
         <div class="canvas-stage" id="canvas-stage">
           <canvas id="ntscrt-canvas" width="960" height="720"></canvas>
+          <canvas id="mirror-canvas" width="960" height="720" hidden aria-label="CPU mirror preview"></canvas>
+          <button id="present-toggle" class="btn-tiny present-toggle" type="button"
+            title="Preview present mode: GPU canvas (fast, direct WebGPU/WebGL) or CPU mirror (full pipeline read back to a 2D canvas — use when the GPU canvas stays black)">GPU canvas</button>
           <div id="compare-line" class="compare-line" hidden>
             <div class="compare-handle" title="Drag to compare original vs processed"></div>
             <span class="compare-label compare-label-left">Original</span>
