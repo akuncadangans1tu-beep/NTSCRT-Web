@@ -331,7 +331,9 @@ impl WebEngine {
             .create_surface(wgpu::SurfaceTarget::Canvas(canvas))
             .map_err(|e| anyhow!("create_surface: {e:?}"))?;
 
-        let adapter = instance
+        // Try a hardware GPU first; if none is exposed (e.g. Windows Microsoft Basic
+        // Render Driver / D3D12 WARP), retry requesting a software fallback adapter.
+        let adapter = match instance
             .request_adapter(&wgpu::RequestAdapterOptions {
                 power_preference: wgpu::PowerPreference::HighPerformance,
                 compatible_surface: Some(&surface),
@@ -339,7 +341,22 @@ impl WebEngine {
                 apply_limit_buckets: false,
             })
             .await
-            .map_err(|e| anyhow!("WebGPU adapter unavailable: {e:?}"))?;
+        {
+            Ok(a) => a,
+            Err(first_err) => instance
+                .request_adapter(&wgpu::RequestAdapterOptions {
+                    power_preference: wgpu::PowerPreference::LowPower,
+                    compatible_surface: Some(&surface),
+                    force_fallback_adapter: true,
+                    apply_limit_buckets: false,
+                })
+                .await
+                .map_err(|fallback_err| {
+                    anyhow!(
+                        "No WebGPU adapter available (hardware: {first_err:?}; software fallback: {fallback_err:?}). On Windows with Microsoft Basic Render Driver (no hardware GPU), enable BOTH #ignore-gpu-blocklist and #enable-unsafe-webgpu in chrome://flags or edge://flags and relaunch, or open this page on a device with a WebGPU-capable GPU."
+                    )
+                })?,
+        };
 
         let al = adapter.limits();
         let mut limits = wgpu::Limits::default().using_resolution(al.clone());

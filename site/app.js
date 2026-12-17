@@ -1347,6 +1347,11 @@ async function boot() {
     setLoading(true, "Initializing WebGPU pipelines (downscale, VCR, TV receiver)...");
     state.session = await wasmMod.NtScrtSession.create("ntscrt-canvas");
     state.adapterInfo = JSON.parse(state.session.adapter_info_json());
+    if (state.adapterInfo.device_type === "Cpu") {
+      showNotice(
+        `Running on software WebGPU (${state.adapterInfo.name}). Output is 100% real NTSCRT, just slower on CPU — keep Downscale at 256–320 px for faster previews.`,
+      );
+    }
 
     loadSourcePattern(0);
     renderPresetList();
@@ -1364,6 +1369,15 @@ async function boot() {
   } catch (err) {
     setLoading(false);
     showError("Initialization Failed", String(err));
+    const body = $("inspector-body");
+    if (body && !state.session) {
+      body.replaceChildren(
+        el("div", {
+          class: "panel-placeholder",
+          text: "WebGPU adapter failed to start, so live controls are disabled. See the error banner above for Windows/browser setup notes.",
+        }),
+      );
+    }
     console.error(err);
   }
 }

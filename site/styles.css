@@ -24,6 +24,11 @@
   box-sizing: border-box;
 }
 
+/* Ensure author `display: flex` rules never override the HTML `hidden` attribute. */
+[hidden] {
+  display: none !important;
+}
+
 html, body {
   margin: 0;
   padding: 0;
