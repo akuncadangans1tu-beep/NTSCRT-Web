@@ -366,8 +366,19 @@ fn apply_ntsc_inplace(
     frame: usize,
     yiq_scratch: &mut Vec<f32>,
 ) -> Result<(f64, f64)> {
+    // Remap the Notch demodulator to Box: on the wasm target the Notch arm's
+    // IIR filter pass silently fails and recovers ~0 chroma (on-device stage
+    // bisect: Notch 10.8 vs Box 80.6; 0.0 with chroma noise off). Covers every
+    // settings source (defaults, presets, JSON import). Remove once the
+    // upstream filter_plane/fearless_simd wasm issue is root-caused.
+    let mut val: Value =
+        serde_json::from_str(settings_json).map_err(|e| anyhow!("ntsc settings: {e}"))?;
+    if val.get("chroma_demodulation").and_then(Value::as_u64) == Some(1) {
+        val["chroma_demodulation"] = Value::from(0);
+    }
+    let normalized = serde_json::to_string(&val).map_err(|e| anyhow!("ntsc settings: {e}"))?;
     let full: NtscEffectFullSettings = SettingsList::<NtscEffectFullSettings>::new()
-        .from_json(settings_json)
+        .from_json(&normalized)
         .map_err(|e| anyhow!("ntsc settings: {e}"))?;
     let effect: NtscEffect = (&full).into();
     let (w, h) = (image.width as usize, image.height as usize);

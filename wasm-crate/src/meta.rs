@@ -298,7 +298,16 @@ pub fn build_metadata() -> AppMetadata {
         crop_ratios,
         crt_shaders,
         ntsc_schema: ntsc_settings().into_iter().map(convert_ntsc).collect(),
-        ntsc_defaults: ntsc_default_values(),
+        ntsc_defaults: {
+            let mut defaults = ntsc_default_values();
+            // On-device stage bisect: the default Notch demodulator recovers
+            // ~0 chroma on the wasm target (iq 10.8 -> 0.0 with chroma noise
+            // off) while Box/OneLine/TwoLine all recover full color (~80).
+            // The Notch arm's IIR filter_plane pass silently fails here, so
+            // default to the Box demodulator until that upstream issue is root-caused.
+            defaults.insert("chroma_demodulation".into(), Value::from(0));
+            defaults
+        },
         ntsc_hidden: HIDDEN_FROM_PANEL.to_vec(),
         digital_groups,
         digital_params,
