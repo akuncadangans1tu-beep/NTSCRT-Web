@@ -85,6 +85,8 @@ jobs:
               -H "Accept: application/vnd.github+json" \
               "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/issues" \
               --data @/tmp/issue.json > /dev/null || true
+            # Annotations are readable through the checks API regardless.
+            python3 -c "import pathlib; t = pathlib.Path('/tmp/err.txt').read_text(errors='replace'); print('::error title=WASM build error::' + t[-3500:].replace('\n', '%0A'))"
             exit 1
           fi
 
