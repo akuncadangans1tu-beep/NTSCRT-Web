@@ -153,10 +153,59 @@ struct PreparedKey {
 
 struct PreparedTextures {
     key: PreparedKey,
-    cropped: wgpu::Texture,
+    /// Lazily uploaded only when Compare mode (`compare_split >= 0`) is active.
+    cropped: Option<wgpu::Texture>,
     processed: wgpu::Texture,
     processed_cpu: Option<Image>,
     cropped_size: (u32, u32),
+    same_as_source: bool,
+}
+
+#[derive(Default)]
+struct TexSlot {
+    tex: Option<wgpu::Texture>,
+    size: (u32, u32),
+    usage: wgpu::TextureUsages,
+}
+
+impl TexSlot {
+    fn get_or_create(
+        &mut self,
+        device: &wgpu::Device,
+        size: (u32, u32),
+        usage: wgpu::TextureUsages,
+        label: &str,
+    ) -> wgpu::Texture {
+        let want_size = (size.0.max(1), size.1.max(1));
+        if self.tex.is_none() || self.size != want_size || self.usage != usage {
+            self.tex = Some(make_texture(device, want_size, usage, label));
+            self.size = want_size;
+            self.usage = usage;
+        }
+        self.tex.as_ref().unwrap().clone()
+    }
+}
+
+fn upload_rgba_into(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    slot: &mut TexSlot,
+    image: &Image,
+    usage: wgpu::TextureUsages,
+    label: &str,
+) -> wgpu::Texture {
+    let tex = slot.get_or_create(device, (image.width, image.height), usage, label);
+    queue.write_texture(
+        tex.as_image_copy(),
+        &image.rgba,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(image.width * 4),
+            rows_per_image: Some(image.height),
+        },
+        tex.size(),
+    );
+    tex
 }
 
 struct CompatStageCache {
@@ -209,6 +258,17 @@ pub struct WebEngine {
     blit_pipe: wgpu::RenderPipeline,
     blit_bgl: wgpu::BindGroupLayout,
     blit_sampler: wgpu::Sampler,
+    blit_ubuf: wgpu::Buffer,
+
+    // Persistent texture & buffer pools (eliminates per-frame WebGL2 alloc/delete churn).
+    tex_cropped: TexSlot,
+    tex_processed: TexSlot,
+    tex_compat: TexSlot,
+    tex_shader_in: TexSlot,
+    tex_crt_out: TexSlot,
+    export_read_buf: Option<(u64, wgpu::Buffer)>,
+    yiq_scratch: Vec<f32>,
+    cpu_scratch: cpu_compute::CpuScratch,
 
     glitch_renderer: GlitchRenderer,
     digital_renderer: DigitalVideoRenderer,
@@ -285,15 +345,21 @@ fn make_texture(
     })
 }
 
-fn apply_ntsc_inplace(image: &mut Image, settings_json: &str, frame: usize) -> Result<()> {
+fn apply_ntsc_inplace(
+    image: &mut Image,
+    settings_json: &str,
+    frame: usize,
+    yiq_scratch: &mut Vec<f32>,
+) -> Result<()> {
     let full: NtscEffectFullSettings = SettingsList::<NtscEffectFullSettings>::new()
         .from_json(settings_json)
         .map_err(|e| anyhow!("ntsc settings: {e}"))?;
     let effect: NtscEffect = (&full).into();
     let (w, h) = (image.width as usize, image.height as usize);
     let field = effect.use_field.to_yiq_field(frame);
-    let mut yiq = vec![0f32; YiqView::buf_length_for((w, h), field)];
-    let mut view = YiqView::from_parts(&mut yiq, (w, h), field);
+    let need = YiqView::buf_length_for((w, h), field);
+    yiq_scratch.resize(need, 0.0);
+    let mut view = YiqView::from_parts(&mut yiq_scratch[..need], (w, h), field);
     let blit = BlitInfo::from_full_frame(w, h, w * 4);
     view.set_from_strided_buffer::<Rgbx, u8, _>(&mut image.rgba, blit, ());
     effect.apply_effect_to_yiq(&mut view, frame, [1.0, 1.0]);
@@ -698,6 +764,12 @@ impl WebEngine {
             address_mode_v: wgpu::AddressMode::ClampToEdge,
             ..Default::default()
         });
+        let blit_ubuf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("blit uniforms"),
+            size: 16,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
 
         let raw_info = adapter.get_info();
         let dev_limits = device.limits();
@@ -743,6 +815,15 @@ impl WebEngine {
             blit_pipe,
             blit_bgl,
             blit_sampler,
+            blit_ubuf,
+            tex_cropped: TexSlot::default(),
+            tex_processed: TexSlot::default(),
+            tex_compat: TexSlot::default(),
+            tex_shader_in: TexSlot::default(),
+            tex_crt_out: TexSlot::default(),
+            export_read_buf: None,
+            yiq_scratch: Vec::new(),
+            cpu_scratch: cpu_compute::CpuScratch::default(),
             glitch_renderer: GlitchRenderer::default(),
             digital_renderer: DigitalVideoRenderer::new(),
             chain: None,
@@ -861,21 +942,6 @@ impl WebEngine {
         self.last_gpu_error.lock().ok().and_then(|mut g| g.take())
     }
 
-    fn upload_rgba(&self, image: &Image, usage: wgpu::TextureUsages, label: &str) -> wgpu::Texture {
-        let tex = make_texture(&self.device, (image.width, image.height), usage, label);
-        self.queue.write_texture(
-            tex.as_image_copy(),
-            &image.rgba,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(image.width * 4),
-                rows_per_image: Some(image.height),
-            },
-            tex.size(),
-        );
-        tex
-    }
-
     fn dispatch_downscale(
         &self,
         enc: &mut wgpu::CommandEncoder,
@@ -975,17 +1041,21 @@ impl WebEngine {
         dst
     }
 
-    /// Execute the complete Stage 1 pipeline into `enc` and return:
+    /// Execute the complete pipeline into `enc` and return:
     /// (rendered_output_tex_or_cpu, cropped_original_tex, stats).
     fn encode_pipeline(
         &mut self,
         enc: &mut wgpu::CommandEncoder,
         cfg: &RenderConfig,
+        want_cpu_out: bool,
     ) -> Result<(PipelineOut, wgpu::Texture, RenderStats)> {
-        let src_ref = self.source.as_ref().context("no source image loaded")?;
-        let (source_width, source_height) = (src_ref.width, src_ref.height);
+        let (source_width, source_height) = {
+            let src_ref = self.source.as_ref().context("no source image loaded")?;
+            (src_ref.width, src_ref.height)
+        };
         let version = cfg.version.unwrap_or(4);
         let frame = cfg.frame.unwrap_or(0);
+        let need_compare = cfg.compare_split.unwrap_or(-1.0) >= 0.0;
         let max_dim = self.device.limits().max_texture_dimension_2d.min(4096);
         let is_compat = self.backend_kind == BackendKind::WebGl2Compat;
 
@@ -1031,69 +1101,134 @@ impl WebEngine {
             active_stages.push("NTSC".into());
         }
 
+        let tex_usage = wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_DST
+            | wgpu::TextureUsages::COPY_SRC;
+
         // Reuse cached CPU output unless source/crop/digital/ntsc/frame changed.
         if self.prepared.as_ref().map(|p| &p.key) != Some(&key) {
             let t0 = now_ms();
-            let cropped_img = match crop {
-                Some(c) => c.apply(src_ref),
-                None => src_ref.clone(),
-            };
-            let cropped_size = (cropped_img.width, cropped_img.height);
-            let mut processed_img = cropped_img.clone();
+            let has_cpu_effect = digital.is_some() || ntsc_json.is_some();
 
-            let downscale_for_cap = parse_downscale(cfg.downscale.as_ref(), cropped_size, one_field);
-            if let Some(ref d_settings) = digital {
-                let cap = match downscale_for_cap {
-                    Some(ds) => (ds.width as usize, ds.picture_height() as usize),
-                    None => DigitalVideoRenderer::capture_size(
-                        processed_img.width as usize,
-                        processed_img.height as usize,
-                        (processed_img.width as usize).min(1280),
-                    ),
+            let (cropped_size, cropped_tex, processed_tex, processed_cpu, same_as_source) =
+                if crop.is_none() && !has_cpu_effect {
+                    let src_ref = self.source.as_ref().context("no source image loaded")?;
+                    let processed_tex = upload_rgba_into(
+                        &self.device,
+                        &self.queue,
+                        &mut self.tex_processed,
+                        src_ref,
+                        tex_usage,
+                        "cpu processed",
+                    );
+                    let cropped_tex = if need_compare { Some(processed_tex.clone()) } else { None };
+                    let cpu = if is_compat { Some(src_ref.clone()) } else { None };
+                    ((source_width, source_height), cropped_tex, processed_tex, cpu, true)
+                } else {
+                    let mut processed_img = {
+                        let src_ref = self.source.as_ref().context("no source image loaded")?;
+                        match crop {
+                            Some(ref c) => c.apply(src_ref),
+                            None => src_ref.clone(),
+                        }
+                    };
+                    let cropped_size = (processed_img.width, processed_img.height);
+                    let pre_cropped_tex = if need_compare && has_cpu_effect {
+                        Some(upload_rgba_into(
+                            &self.device,
+                            &self.queue,
+                            &mut self.tex_cropped,
+                            &processed_img,
+                            tex_usage,
+                            "cropped source",
+                        ))
+                    } else {
+                        None
+                    };
+
+                    let downscale_for_cap = parse_downscale(cfg.downscale.as_ref(), cropped_size, one_field);
+                    if let Some(ref d_settings) = digital {
+                        let cap = match downscale_for_cap {
+                            Some(ds) => (ds.width as usize, ds.picture_height() as usize),
+                            None => DigitalVideoRenderer::capture_size(
+                                processed_img.width as usize,
+                                processed_img.height as usize,
+                                (processed_img.width as usize).min(1280),
+                            ),
+                        };
+                        self.digital_renderer = DigitalVideoRenderer::new();
+                        self.digital_renderer.process(
+                            frame as i64,
+                            &mut processed_img.rgba,
+                            processed_img.width as usize,
+                            processed_img.height as usize,
+                            processed_img.width as usize * 4,
+                            cap,
+                            30.0,
+                            d_settings,
+                            None,
+                            None,
+                        );
+                    }
+
+                    if let Some(ref json) = ntsc_json {
+                        apply_ntsc_inplace(&mut processed_img, json, frame, &mut self.yiq_scratch)?;
+                    }
+
+                    let processed_tex = upload_rgba_into(
+                        &self.device,
+                        &self.queue,
+                        &mut self.tex_processed,
+                        &processed_img,
+                        tex_usage,
+                        "cpu processed",
+                    );
+                    let cropped_tex = if !has_cpu_effect && need_compare {
+                        Some(processed_tex.clone())
+                    } else {
+                        pre_cropped_tex
+                    };
+                    let cpu = if is_compat { Some(processed_img) } else { None };
+                    (cropped_size, cropped_tex, processed_tex, cpu, !has_cpu_effect)
                 };
-                self.digital_renderer = DigitalVideoRenderer::new();
-                self.digital_renderer.process(
-                    frame as i64,
-                    &mut processed_img.rgba,
-                    processed_img.width as usize,
-                    processed_img.height as usize,
-                    processed_img.width as usize * 4,
-                    cap,
-                    30.0,
-                    d_settings,
-                    None,
-                    None,
-                );
-            }
 
-            if let Some(ref json) = ntsc_json {
-                apply_ntsc_inplace(&mut processed_img, json, frame)?;
-            }
-
-            let tex_usage = wgpu::TextureUsages::TEXTURE_BINDING
-                | wgpu::TextureUsages::COPY_DST
-                | wgpu::TextureUsages::COPY_SRC;
-            let cropped_tex = self.upload_rgba(&cropped_img, tex_usage, "cropped source");
-            let processed_tex = self.upload_rgba(&processed_img, tex_usage, "cpu processed");
             self.last_cpu_ms = now_ms() - t0;
             self.prepared = Some(PreparedTextures {
                 key: key.clone(),
                 cropped: cropped_tex,
                 processed: processed_tex,
-                processed_cpu: if is_compat { Some(processed_img) } else { None },
+                processed_cpu,
                 cropped_size,
+                same_as_source,
             });
             self.compat_cache = None;
         }
 
-        let (cropped_size, cropped_tex, processed_tex, processed_cpu) = {
+        // Lazily upload the untouched cropped source only if Compare mode is turned on.
+        if need_compare && self.prepared.as_ref().is_some_and(|p| p.cropped.is_none()) {
+            let same = self.prepared.as_ref().unwrap().same_as_source;
+            let tex = if same {
+                self.prepared.as_ref().unwrap().processed.clone()
+            } else {
+                let src_ref = self.source.as_ref().context("no source image loaded")?;
+                let tmp = crop.as_ref().map(|c| c.apply(src_ref));
+                let img_ref = tmp.as_ref().unwrap_or(src_ref);
+                upload_rgba_into(
+                    &self.device,
+                    &self.queue,
+                    &mut self.tex_cropped,
+                    img_ref,
+                    tex_usage,
+                    "cropped source",
+                )
+            };
+            self.prepared.as_mut().unwrap().cropped = Some(tex);
+        }
+
+        let (cropped_size, cropped_tex, processed_tex) = {
             let prep = self.prepared.as_ref().expect("prepared");
-            (
-                prep.cropped_size,
-                prep.cropped.clone(),
-                prep.processed.clone(),
-                if is_compat { prep.processed_cpu.clone() } else { None },
-            )
+            let orig = prep.cropped.as_ref().unwrap_or(&prep.processed).clone();
+            (prep.cropped_size, orig, prep.processed.clone())
         };
         let downscale_spec = parse_downscale(cfg.downscale.as_ref(), cropped_size, one_field);
         let glitch_parsed = parse_glitch(cfg.glitch.as_ref(), version);
@@ -1101,7 +1236,7 @@ impl WebEngine {
         // Downscale + VCR + Glitch / TV Receiver stage:
         // GPU WGSL compute on WebGPU; exact 1:1 CPU WASM ports on WebGL2 compat mode.
         let mut total_cpu_ms = self.last_cpu_ms;
-        let (chain_input_tex, chain_input_cpu): (wgpu::Texture, Option<Image>) = if is_compat {
+        let (chain_input_tex, input_size, chain_input_cpu): (wgpu::Texture, (u32, u32), Option<Image>) = if is_compat {
             let ds_key = format!("{downscale_spec:?}");
             let gl_key = glitch_parsed
                 .as_ref()
@@ -1113,7 +1248,12 @@ impl WebEngine {
             });
             if !cache_hit {
                 let t1 = now_ms();
-                let mut img = processed_cpu.context("compat CPU image missing")?;
+                let mut img = self
+                    .prepared
+                    .as_ref()
+                    .and_then(|p| p.processed_cpu.as_ref())
+                    .context("compat CPU image missing")?
+                    .clone();
                 let mut stages = Vec::new();
                 if let Some(spec) = downscale_spec {
                     stages.push("Downscale".into());
@@ -1139,12 +1279,16 @@ impl WebEngine {
                         Raster::new(w as usize, h as usize),
                         &GlitchFrame { settings: glitch_settings, time, history: None },
                     );
-                    img = cpu_compute::run_glitch(&img, &plan);
+                    img = cpu_compute::run_glitch_with_scratch(&img, &plan, &mut self.cpu_scratch);
                 }
-                let tex_usage = wgpu::TextureUsages::TEXTURE_BINDING
-                    | wgpu::TextureUsages::COPY_DST
-                    | wgpu::TextureUsages::COPY_SRC;
-                let tex = self.upload_rgba(&img, tex_usage, "compat stage out");
+                let tex = upload_rgba_into(
+                    &self.device,
+                    &self.queue,
+                    &mut self.tex_compat,
+                    &img,
+                    tex_usage,
+                    "compat stage out",
+                );
                 let stage_ms = now_ms() - t1;
                 self.compat_cache = Some(CompatStageCache {
                     prepared_key: key,
@@ -1159,7 +1303,8 @@ impl WebEngine {
             let cached = self.compat_cache.as_ref().expect("compat cache");
             active_stages.extend(cached.active_stages.iter().cloned());
             total_cpu_ms += cached.stage_ms;
-            (cached.tex.clone(), Some(cached.result.clone()))
+            let cpu_out = if want_cpu_out { Some(cached.result.clone()) } else { None };
+            (cached.tex.clone(), (cached.result.width, cached.result.height), cpu_out)
         } else {
             let mut chain_input = processed_tex;
             let gc = self.gpu_compute.as_ref().expect("webgpu compute");
@@ -1203,11 +1348,11 @@ impl WebEngine {
                 gc.glitch_gpu.encode(&self.device, &self.queue, enc, &chain_input, &out, &plan);
                 chain_input = out;
             }
-            (chain_input, None)
+            let sz = (chain_input.width(), chain_input.height());
+            (chain_input, sz, None)
         };
 
         // CRT Shader stage (`librashader-runtime-wgpu` WGPU/WGSL — runs on both WebGPU and WebGL2!).
-        let input_size = (chain_input_tex.width(), chain_input_tex.height());
         let want_shader = cfg.shader.as_ref().filter(|s| s.enabled && s.preset.is_some());
         let (out_val, render_size, render_multiple) = if let Some(scfg) = want_shader {
             let requested_id = scfg.preset.as_deref().unwrap_or("royale");
@@ -1224,12 +1369,17 @@ impl WebEngine {
 
             let safe_in = preview::shader_input_within(input_size, max_dim);
             let shader_in = if safe_in != input_size {
-                if let Some(ref cpu_img) = chain_input_cpu {
-                    let scaled = cpu_compute::downscale_area(cpu_img, safe_in.0, safe_in.1);
-                    let usage = wgpu::TextureUsages::TEXTURE_BINDING
-                        | wgpu::TextureUsages::COPY_DST
-                        | wgpu::TextureUsages::COPY_SRC;
-                    self.upload_rgba(&scaled, usage, "shader input cpu")
+                if is_compat {
+                    let cpu_img = self.compat_cache.as_ref().expect("compat cache");
+                    let scaled = cpu_compute::downscale_area(&cpu_img.result, safe_in.0, safe_in.1);
+                    upload_rgba_into(
+                        &self.device,
+                        &self.queue,
+                        &mut self.tex_shader_in,
+                        &scaled,
+                        tex_usage,
+                        "shader input cpu",
+                    )
                 } else {
                     let gc = self.gpu_compute.as_ref().expect("webgpu compute");
                     let down = make_texture(
@@ -1274,7 +1424,7 @@ impl WebEngine {
                 safe_in.0.saturating_mul(mult).min(max_dim),
                 safe_in.1.saturating_mul(mult).min(max_dim),
             );
-            let out = make_texture(
+            let out = self.tex_crt_out.get_or_create(
                 &self.device,
                 render_size,
                 wgpu::TextureUsages::RENDER_ATTACHMENT
@@ -1337,7 +1487,7 @@ impl WebEngine {
         let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("ntscrt preview"),
         });
-        let (out_val, original, stats) = self.encode_pipeline(&mut enc, cfg)?;
+        let (out_val, original, stats) = self.encode_pipeline(&mut enc, cfg, false)?;
         let rendered = match out_val {
             PipelineOut::Gpu(tex) | PipelineOut::CpuReady { tex, .. } => tex,
         };
@@ -1361,22 +1511,13 @@ impl WebEngine {
             (1.0, img_aspect / canvas_aspect)
         };
         let split_x = cfg.compare_split.unwrap_or(-1.0);
-        let u_bytes: Vec<u8> = [
+        let u_data: [f32; 4] = [
             fit_x,
             fit_y,
             split_x,
             if self.surface_linearize { 1.0 } else { 0.0 },
-        ]
-        .iter()
-        .flat_map(|v| v.to_le_bytes())
-        .collect();
-        let ubuf = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("blit uniforms"),
-            size: u_bytes.len() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        self.queue.write_buffer(&ubuf, 0, &u_bytes);
+        ];
+        self.queue.write_buffer(&self.blit_ubuf, 0, bytemuck::cast_slice(&u_data));
 
         let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("blit bg"),
@@ -1394,7 +1535,7 @@ impl WebEngine {
                     binding: 2,
                     resource: wgpu::BindingResource::Sampler(&self.blit_sampler),
                 },
-                wgpu::BindGroupEntry { binding: 3, resource: ubuf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: self.blit_ubuf.as_entire_binding() },
             ],
         });
 
@@ -1441,7 +1582,7 @@ impl WebEngine {
         let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("ntscrt export"),
         });
-        let (out_val, _original, _stats) = self.encode_pipeline(&mut enc, cfg)?;
+        let (out_val, _original, _stats) = self.encode_pipeline(&mut enc, cfg, true)?;
 
         // Fast zero-readback path in WebGL2 compat mode when CRT shader is off.
         if let PipelineOut::CpuReady { cpu, .. } = out_val {
@@ -1480,16 +1621,21 @@ impl WebEngine {
         let (w, h) = (final_tex.width(), final_tex.height());
         let row_bytes = w * 4;
         let stride = row_bytes.div_ceil(256) * 256;
-        let read_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("export readback"),
-            size: (stride as u64) * (h as u64),
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
+        let need_bytes = (stride as u64) * (h as u64);
+        if !self.export_read_buf.as_ref().is_some_and(|(sz, _)| *sz == need_bytes) {
+            let buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("export readback"),
+                size: need_bytes,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            self.export_read_buf = Some((need_bytes, buf));
+        }
+        let read_buf = &self.export_read_buf.as_ref().unwrap().1;
         enc.copy_texture_to_buffer(
             final_tex.as_image_copy(),
             wgpu::TexelCopyBufferInfo {
-                buffer: &read_buf,
+                buffer: read_buf,
                 layout: wgpu::TexelCopyBufferLayout {
                     offset: 0,
                     bytes_per_row: Some(stride),

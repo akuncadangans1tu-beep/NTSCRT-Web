@@ -34,19 +34,6 @@ fn mix3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
 }
 
 #[inline]
-fn load_rgba_u8(img: &Image, x: i32, y: i32) -> [f32; 4] {
-    let cx = x.clamp(0, img.width as i32 - 1) as usize;
-    let cy = y.clamp(0, img.height as i32 - 1) as usize;
-    let i = (cy * img.width as usize + cx) * 4;
-    [
-        img.rgba[i] as f32 * (1.0 / 255.0),
-        img.rgba[i + 1] as f32 * (1.0 / 255.0),
-        img.rgba[i + 2] as f32 * (1.0 / 255.0),
-        img.rgba[i + 3] as f32 * (1.0 / 255.0),
-    ]
-}
-
-#[inline]
 fn store_rgba_u8(dst: &mut [u8], width: usize, x: usize, y: usize, c: [f32; 4]) {
     let i = (y * width + x) * 4;
     dst[i] = (c[0].clamp(0.0, 1.0) * 255.0).round() as u8;
@@ -129,44 +116,117 @@ fn filter_radius(kind: u32) -> f32 {
     }
 }
 
+/// Reusable heap buffers & filter caches for `cpu_compute` so video playback
+/// and offline export never reallocate/zero multi-megabyte VCR/composite arrays
+/// or recompute `sin_cos` / filter bank tables on every frame.
+#[derive(Default)]
+pub struct CpuScratch {
+    // VCR scratch buffers
+    rf: Vec<f32>,
+    iq: Vec<[f32; 2]>,
+    seg: Vec<[f32; 4]>,
+    mag: Vec<[f32; 2]>,
+    pb: Vec<f32>,
+    zb: Vec<[f32; 2]>,
+    luma: Vec<f32>,
+    chroma: Vec<[f32; 2]>,
+    combed: Vec<[f32; 2]>,
+    burst: Vec<[f32; 2]>,
+    color: Vec<[f32; 4]>,
+    cu_sincos: Vec<(f32, f32)>,
+    cu_sincos_key: (usize, u32),
+    fm_taps: Vec<[f32; 2]>,
+    bank_cache: [Option<(u64, Vec<f32>)>; 2],
+    pic_a: Vec<[f32; 3]>,
+    pic_b: Vec<[f32; 3]>,
+
+    // Composite / noise per-line caches in `glitch_compose`
+    comp_line_id: i32,
+    comp_has_noise: bool,
+    comp_n_lo: i32,
+    comp_n_hi: i32,
+    comp_buf: Vec<[f32; 3]>, // [c0, c1, gauss]
+    row_ni: Vec<f32>,
+    row_nq: Vec<f32>,
+}
+
 pub fn downscale_area(src: &Image, dw: u32, dh: u32) -> Image {
-    let (sw, sh) = (src.width, src.height);
-    let mut dst = vec![0u8; (dw as usize) * (dh as usize) * 4];
+    let (sw, sh) = (src.width as usize, src.height as usize);
+    let (dw_u, dh_u) = (dw as usize, dh as usize);
+    let mut dst = vec![0u8; dw_u * dh_u * 4];
+    if sw == 0 || sh == 0 || dw_u == 0 || dh_u == 0 {
+        return Image::new(dw, dh, dst);
+    }
+
+    // Precompute X spans once (identical overlap weights, zero per-pixel clamp).
+    let sx_scale = sw as f32 / dw as f32;
+    let sy_scale = sh as f32 / dh as f32;
+    let mut x_taps: Vec<(usize, f32)> = Vec::with_capacity(dw_u * 4);
+    let mut x_ranges: Vec<(usize, usize)> = Vec::with_capacity(dw_u);
+    let mut x_wsums: Vec<f32> = Vec::with_capacity(dw_u);
+    for gx in 0..dw {
+        let sx0 = gx as f32 * sx_scale;
+        let sx1 = (gx + 1) as f32 * sx_scale;
+        let x0 = sx0.floor() as i32;
+        let x1 = sx1.ceil() as i32;
+        let start = x_taps.len();
+        let mut wx_sum = 0.0_f32;
+        for x in x0..x1 {
+            let fx = ((x as f32 + 1.0).min(sx1) - (x as f32).max(sx0)).clamp(0.0, 1.0);
+            let cx = x.clamp(0, sw as i32 - 1) as usize;
+            x_taps.push((cx * 4, fx));
+            wx_sum += fx;
+        }
+        x_ranges.push((start, x_taps.len()));
+        x_wsums.push(wx_sum);
+    }
+
+    let mut y_taps: Vec<(usize, f32)> = Vec::with_capacity(8);
+    let src_bytes = &src.rgba;
     for gy in 0..dh {
-        let sy0 = gy as f32 * sh as f32 / dh as f32;
-        let sy1 = (gy + 1) as f32 * sh as f32 / dh as f32;
+        let sy0 = gy as f32 * sy_scale;
+        let sy1 = (gy + 1) as f32 * sy_scale;
         let y0 = sy0.floor() as i32;
         let y1 = sy1.ceil() as i32;
-        for gx in 0..dw {
-            let sx0 = gx as f32 * sw as f32 / dw as f32;
-            let sx1 = (gx + 1) as f32 * sw as f32 / dw as f32;
-            let x0 = sx0.floor() as i32;
-            let x1 = sx1.ceil() as i32;
-            let mut acc = [0.0_f32; 4];
-            let mut wsum = 0.0_f32;
-            for y in y0..y1 {
-                let fy = ((y as f32 + 1.0).min(sy1) - (y as f32).max(sy0)).clamp(0.0, 1.0);
-                let cy = y.clamp(0, sh as i32 - 1);
-                for x in x0..x1 {
-                    let fx = ((x as f32 + 1.0).min(sx1) - (x as f32).max(sx0)).clamp(0.0, 1.0);
-                    let cx = x.clamp(0, sw as i32 - 1);
-                    let w = fx * fy;
-                    let p = load_rgba_u8(src, cx, cy);
-                    acc[0] += p[0] * w;
-                    acc[1] += p[1] * w;
-                    acc[2] += p[2] * w;
-                    acc[3] += p[3] * w;
-                    wsum += w;
+        y_taps.clear();
+        let mut wy_sum = 0.0_f32;
+        for y in y0..y1 {
+            let fy = ((y as f32 + 1.0).min(sy1) - (y as f32).max(sy0)).clamp(0.0, 1.0);
+            let cy = y.clamp(0, sh as i32 - 1) as usize;
+            y_taps.push((cy * sw * 4, fy));
+            wy_sum += fy;
+        }
+        let dst_row = gy as usize * dw_u * 4;
+        for gx in 0..dw_u {
+            let (xs, xe) = x_ranges[gx];
+            let wsum = x_wsums[gx] * wy_sum;
+            let inv = (1.0 / wsum.max(1e-6)) * (1.0 / 255.0);
+            let mut r = 0.0_f32;
+            let mut g = 0.0_f32;
+            let mut b = 0.0_f32;
+            let mut a = 0.0_f32;
+            for &(row_off, fy) in &y_taps {
+                let mut rr = 0.0_f32;
+                let mut gg = 0.0_f32;
+                let mut bb = 0.0_f32;
+                let mut aa = 0.0_f32;
+                for &(cx4, fx) in &x_taps[xs..xe] {
+                    let p = &src_bytes[row_off + cx4..row_off + cx4 + 4];
+                    rr += p[0] as f32 * fx;
+                    gg += p[1] as f32 * fx;
+                    bb += p[2] as f32 * fx;
+                    aa += p[3] as f32 * fx;
                 }
+                r += rr * fy;
+                g += gg * fy;
+                b += bb * fy;
+                a += aa * fy;
             }
-            let inv = 1.0 / wsum.max(1e-6);
-            store_rgba_u8(
-                &mut dst,
-                dw as usize,
-                gx as usize,
-                gy as usize,
-                [acc[0] * inv, acc[1] * inv, acc[2] * inv, acc[3] * inv],
-            );
+            let d = dst_row + gx * 4;
+            dst[d] = ((r * inv).clamp(0.0, 1.0) * 255.0).round() as u8;
+            dst[d + 1] = ((g * inv).clamp(0.0, 1.0) * 255.0).round() as u8;
+            dst[d + 2] = ((b * inv).clamp(0.0, 1.0) * 255.0).round() as u8;
+            dst[d + 3] = ((a * inv).clamp(0.0, 1.0) * 255.0).round() as u8;
         }
     }
     Image::new(dw, dh, dst)
@@ -190,47 +250,59 @@ fn downscale_nearest(src: &Image, dw: u32, dh: u32) -> Image {
 }
 
 fn downscale_separable_pass(src: &Image, dw: u32, dh: u32, kind: u32, vertical: bool) -> Image {
-    let (sw, sh) = (src.width, src.height);
-    let (out_w, out_h) = if vertical { (dw, dh) } else { (dw, sh) };
-    let (n_src, n_dst) = if vertical { (sh, dh) } else { (sw, dw) };
+    let (sw, sh) = (src.width as usize, src.height as usize);
+    let (out_w, out_h) = if vertical { (dw as usize, dh as usize) } else { (dw as usize, sh) };
+    let (n_src, n_dst) = if vertical { (src.height, dh) } else { (src.width, dw) };
     let scale = 1.0_f32.max(n_src as f32 / n_dst as f32);
     let support = filter_radius(kind) * scale;
-    let mut dst = vec![0u8; (out_w as usize) * (out_h as usize) * 4];
+    let mut dst = vec![0u8; out_w * out_h * 4];
+    let src_bytes = &src.rgba;
 
-    // Precompute taps per output position (same math, faster on CPU).
-    let mut taps_buf: Vec<(i32, f32)> = Vec::new();
     if !vertical {
+        // Precompute horizontal taps once across all rows; iterate row-major for cache locality.
+        let mut x_taps: Vec<(usize, f32)> = Vec::new();
+        let mut x_ranges: Vec<(usize, usize, f32)> = Vec::with_capacity(out_w);
         for gx in 0..out_w {
             let center = (gx as f32 + 0.5) * n_src as f32 / n_dst as f32 - 0.5;
             let lo = (center - support).ceil() as i32;
             let hi = (center + support).floor() as i32;
-            taps_buf.clear();
+            let start = x_taps.len();
             let mut wsum = 0.0_f32;
             for i in lo..=hi {
                 let w = filter_weight(kind, (i as f32 - center) / scale);
-                taps_buf.push((i.clamp(0, n_src as i32 - 1), w));
+                let cx = i.clamp(0, n_src as i32 - 1) as usize;
+                x_taps.push((cx * 4, w));
                 wsum += w;
             }
-            let inv = 1.0 / wsum.max(1e-6);
-            for gy in 0..out_h {
-                let mut acc = [0.0_f32; 4];
-                for &(cx, w) in &taps_buf {
-                    let p = load_rgba_u8(src, cx, gy as i32);
-                    acc[0] += p[0] * w;
-                    acc[1] += p[1] * w;
-                    acc[2] += p[2] * w;
-                    acc[3] += p[3] * w;
+            let inv = (1.0 / wsum.max(1e-6)) * (1.0 / 255.0);
+            x_ranges.push((start, x_taps.len(), inv));
+        }
+        for gy in 0..out_h {
+            let src_row = gy * sw * 4;
+            let dst_row = gy * out_w * 4;
+            for (gx, &(xs, xe, inv)) in x_ranges.iter().enumerate() {
+                let mut r = 0.0_f32;
+                let mut g = 0.0_f32;
+                let mut b = 0.0_f32;
+                let mut a = 0.0_f32;
+                for &(cx4, w) in &x_taps[xs..xe] {
+                    let p = &src_bytes[src_row + cx4..src_row + cx4 + 4];
+                    r += p[0] as f32 * w;
+                    g += p[1] as f32 * w;
+                    b += p[2] as f32 * w;
+                    a += p[3] as f32 * w;
                 }
-                store_rgba_u8(
-                    &mut dst,
-                    out_w as usize,
-                    gx as usize,
-                    gy as usize,
-                    [acc[0] * inv, acc[1] * inv, acc[2] * inv, acc[3] * inv],
-                );
+                let d = dst_row + gx * 4;
+                dst[d] = ((r * inv).clamp(0.0, 1.0) * 255.0).round() as u8;
+                dst[d + 1] = ((g * inv).clamp(0.0, 1.0) * 255.0).round() as u8;
+                dst[d + 2] = ((b * inv).clamp(0.0, 1.0) * 255.0).round() as u8;
+                dst[d + 3] = ((a * inv).clamp(0.0, 1.0) * 255.0).round() as u8;
             }
         }
     } else {
+        // Row-major vertical pass: accumulate weighted source rows into a single f32 row buffer.
+        let mut taps_buf: Vec<(usize, f32)> = Vec::new();
+        let mut row_acc = vec![0.0_f32; out_w * 4];
         for gy in 0..out_h {
             let center = (gy as f32 + 0.5) * n_src as f32 / n_dst as f32 - 0.5;
             let lo = (center - support).ceil() as i32;
@@ -239,30 +311,25 @@ fn downscale_separable_pass(src: &Image, dw: u32, dh: u32, kind: u32, vertical: 
             let mut wsum = 0.0_f32;
             for i in lo..=hi {
                 let w = filter_weight(kind, (i as f32 - center) / scale);
-                taps_buf.push((i.clamp(0, n_src as i32 - 1), w));
+                let cy = i.clamp(0, n_src as i32 - 1) as usize;
+                taps_buf.push((cy * sw * 4, w));
                 wsum += w;
             }
-            let inv = 1.0 / wsum.max(1e-6);
-            for gx in 0..out_w {
-                let mut acc = [0.0_f32; 4];
-                for &(cy, w) in &taps_buf {
-                    let p = load_rgba_u8(src, gx as i32, cy);
-                    acc[0] += p[0] * w;
-                    acc[1] += p[1] * w;
-                    acc[2] += p[2] * w;
-                    acc[3] += p[3] * w;
+            let inv = (1.0 / wsum.max(1e-6)) * (1.0 / 255.0);
+            row_acc.fill(0.0);
+            for &(srow, w) in &taps_buf {
+                let sline = &src_bytes[srow..srow + out_w * 4];
+                for (acc, &px) in row_acc.iter_mut().zip(sline.iter()) {
+                    *acc += px as f32 * w;
                 }
-                store_rgba_u8(
-                    &mut dst,
-                    out_w as usize,
-                    gx as usize,
-                    gy as usize,
-                    [acc[0] * inv, acc[1] * inv, acc[2] * inv, acc[3] * inv],
-                );
+            }
+            let drow = gy * out_w * 4;
+            for (d, &acc) in dst[drow..drow + out_w * 4].iter_mut().zip(row_acc.iter()) {
+                *d = ((acc * inv).clamp(0.0, 1.0) * 255.0).round() as u8;
             }
         }
     }
-    Image::new(out_w, out_h, dst)
+    Image::new(out_w as u32, out_h as u32, dst)
 }
 
 pub fn downscale(src: &Image, spec: DownscaleSpec) -> Image {
@@ -841,15 +908,18 @@ fn vcr_pass(
     src_w: usize,
     src_h: usize,
     src_rgb: &[[f32; 3]],
+    out_rgb: &mut Vec<[f32; 3]>,
     plan: &VcrFieldPlan,
     compensate: bool,
     raster: &Raster,
     field: u32,
-    fm_taps: &[[f32; 2]],
-) -> Vec<[f32; 3]> {
+    scratch: &mut CpuScratch,
+) {
     let rows = plan.lines.len().min(src_h);
     if rows == 0 {
-        return src_rgb.to_vec();
+        out_rgb.clear();
+        out_rgb.extend_from_slice(src_rgb);
+        return;
     }
     let u_bytes = vcr::uniforms(plan, compensate, raster, src_w as u32, rows as u32, field);
     let u = VcrU::from_bytes(&u_bytes);
@@ -857,25 +927,75 @@ fn vcr_pass(
     let n = u.n;
     let total = rows * n;
 
-    let gaps = [plan.deck.gap(0), plan.deck.gap(1)];
-    let bank: Vec<f32> = vcr::bank(gaps[0]).into_iter().chain(vcr::bank(gaps[1])).collect();
+    // Populate cached filter bank & FM band taps once per unique head gap.
+    let gap0_bits = plan.deck.gap(0).to_bits();
+    if !scratch.bank_cache[0].as_ref().is_some_and(|(b, _)| *b == gap0_bits) {
+        scratch.bank_cache[0] = Some((gap0_bits, vcr::bank(plan.deck.gap(0))));
+    }
+    let gap1_bits = plan.deck.gap(1).to_bits();
+    if !scratch.bank_cache[1].as_ref().is_some_and(|(b, _)| *b == gap1_bits) {
+        scratch.bank_cache[1] = Some((gap1_bits, vcr::bank(plan.deck.gap(1))));
+    }
+    if scratch.fm_taps.is_empty() {
+        scratch.fm_taps = vcr::fm_band_taps();
+    }
 
-    let mut rf = vec![0.0_f32; total];
-    let mut iq = vec![[0.0_f32; 2]; total];
-    let mut seg = vec![[0.0_f32; 4]; rows * u.segs * 2];
-    let mut mag = vec![[0.0_f32; 2]; total];
-    let mut pb = vec![0.0_f32; total];
-    let mut zb = vec![[0.0_f32; 2]; total];
-    let mut luma = vec![0.0_f32; total];
-    let mut chroma = vec![[0.0_f32; 2]; total];
-    let mut combed = vec![[0.0_f32; 2]; total];
-    let mut burst = vec![[0.0_f32; 2]; rows];
-    let mut color = vec![[0.0_f32; 4]; rows];
+    // Precompute color-under sin/cos once per (n, cu_step) instead of 2*rows*n trig calls.
+    let cu_key = (n, u.cu_step.to_bits());
+    if scratch.cu_sincos_key != cu_key {
+        scratch.cu_sincos.clear();
+        scratch.cu_sincos.reserve(n);
+        for i in 0..n {
+            scratch.cu_sincos.push((u.cu_step * i as f32).sin_cos());
+        }
+        scratch.cu_sincos_key = cu_key;
+    }
 
-    // Pass 1: vcr_record
+    // Reuse VCR working buffers across frames (zero multi-MB malloc/free churn).
+    scratch.rf.resize(total, 0.0);
+    scratch.iq.resize(total, [0.0; 2]);
+    scratch.seg.resize(rows * u.segs * 2, [0.0; 4]);
+    scratch.mag.resize(total, [0.0; 2]);
+    scratch.pb.resize(total, 0.0);
+    scratch.zb.resize(total, [0.0; 2]);
+    scratch.luma.resize(total, 0.0);
+    scratch.chroma.resize(total, [0.0; 2]);
+    scratch.combed.resize(total, [0.0; 2]);
+    scratch.burst.resize(rows, [0.0; 2]);
+    scratch.color.resize(rows, [0.0; 4]);
+
+    let rf = &mut scratch.rf[..total];
+    let iq = &mut scratch.iq[..total];
+    let seg = &mut scratch.seg[..rows * u.segs * 2];
+    let mag = &mut scratch.mag[..total];
+    let pb = &mut scratch.pb[..total];
+    let zb = &mut scratch.zb[..total];
+    let luma = &mut scratch.luma[..total];
+    let chroma = &mut scratch.chroma[..total];
+    let combed = &mut scratch.combed[..total];
+    let burst = &mut scratch.burst[..rows];
+    let color = &mut scratch.color[..rows];
+    let cu_sincos = &scratch.cu_sincos[..n];
+    let fm_taps = scratch.fm_taps.as_slice();
+    let bank0 = scratch.bank_cache[0].as_ref().unwrap().1.as_slice();
+    let bank1 = scratch.bank_cache[1].as_ref().unwrap().1.as_slice();
+
+    // Pass 1: vcr_record (8-entry LUT eliminates rows*n trig calls when link is enabled).
     let lag = if u.link { 13 } else { 0 };
+    let mut link_cs = [(0.0_f32, 0.0_f32); 8];
+    for k in 0..8 {
+        let th = 0.785_398_16 * k as f32;
+        link_cs[k] = (th.cos(), th.sin());
+    }
+    let inv_us_pp = 1.0 / u.us_per_pixel;
+    let act_end = ACT_S + ACT_L;
+    let src_last = src_w as i32 - 1;
+    let inv_140 = 1.0 / 140.0;
+    let tau_dt = TAU * u.dt;
     for y in 0..rows {
         let row = y * n;
+        let src_row = y * src_w;
+        let flip = if (y & 1) != 0 { -1.0_f32 } else { 1.0_f32 };
         let mut s_trap = [-40.0_f32; 4];
         let mut s_i1 = [0.0_f32; 4];
         let mut s_i2 = [0.0_f32; 4];
@@ -892,21 +1012,21 @@ fn vcr_pass(
                 if tm >= BURST_S && tm < BURST_E {
                     c = [BURST_DIR[0] * u.burst_amp, BURST_DIR[1] * u.burst_amp];
                 }
-            } else if tm < ACT_S + ACT_L {
-                let xs = (tm - ACT_S) / u.us_per_pixel - 0.5;
+            } else if tm < act_end {
+                let xs = (tm - ACT_S) * inv_us_pp - 0.5;
                 let x0 = xs.floor();
                 let f = xs - x0;
                 let ix = x0 as i32;
-                let a = src_rgb[y * src_w + ix.clamp(0, src_w as i32 - 1) as usize];
-                let b = src_rgb[y * src_w + (ix + 1).clamp(0, src_w as i32 - 1) as usize];
+                let a = src_rgb[src_row + ix.clamp(0, src_last) as usize];
+                let b = src_rgb[src_row + (ix + 1).clamp(0, src_last) as usize];
                 let q = rgb2yiq(mix3(a, b, f));
                 ire = 7.5 + 92.5 * q[0];
                 c = [q[1], q[2]];
             }
             if u.link {
-                let th = 0.785_398_16 * (i & 7) as f32 + std::f32::consts::PI * (y & 1) as f32;
-                let cs = th.cos();
-                let sn = th.sin();
+                let (cs0, sn0) = link_cs[i & 7];
+                let cs = cs0 * flip;
+                let sn = sn0 * flip;
                 let comp = ire + 92.5 * (c[0] * cs + c[1] * sn);
                 let l = biquad(&mut s_trap, comp, u.nb0, u.nb1, u.nb2, u.na1, u.na2);
                 let dx = (2.0 / 92.5) * comp * cs;
@@ -949,9 +1069,9 @@ fn vcr_pass(
             x_prev = ire;
             e_prev = e;
             let ec = clamp_f(e, u.dark_clip, u.white_clip);
-            let mhz = 3.4 + (ec + 40.0) / 140.0;
-            phase += TAU * mhz * u.dt;
-            phase -= TAU * (phase / TAU).floor();
+            let mhz = 3.4 + (ec + 40.0) * inv_140;
+            phase += mhz * tau_dt;
+            phase -= TAU * (phase * (1.0 / TAU)).floor();
             rf[row + i] = phase.cos();
         }
     }
@@ -1000,16 +1120,18 @@ fn vcr_pass(
         }
     }
 
-    // Pass 3: vcr_magnet
+    // Pass 3: vcr_magnet (reuses precomputed `cu_sincos`).
     for y in 0..rows {
         let own = if lines[y].head == 0 { 1 } else { -1 };
+        let seg_row = y * u.segs;
+        let out_row = y * n;
         for gx in 0..n {
-            let sf = (gx as f32 + 0.5) / 16.0 - 0.5;
+            let sf = (gx as f32 + 0.5) * (1.0 / 16.0) - 0.5;
             let i0 = (sf.floor() as i32).clamp(0, u.segs as i32 - 1) as usize;
             let i1 = (i0 + 1).min(u.segs - 1);
             let mut t = clamp_f(sf - i0 as f32, 0.0, 1.0);
-            let b0 = (y * u.segs + i0) * 2;
-            let b1 = (y * u.segs + i1) * 2;
+            let b0 = (seg_row + i0) * 2;
+            let b1 = (seg_row + i1) * 2;
             let a0 = seg[b0];
             let c0 = seg[b0 + 1];
             let a1 = seg[b1];
@@ -1032,8 +1154,7 @@ fn vcr_pass(
             let kc = (if t < 0.5 { a0[1] } else { a1[1] }) as i32;
             let gf = [a[2], c[0], c[2]];
             let gc = [a[3], c[1], c[3]];
-            let ang = u.cu_step * gx as f32;
-            let (sa, ca) = ang.sin_cos();
+            let (sa, ca) = cu_sincos[gx];
             let mut acc = 0.0_f32;
             for k3 in 0..3 {
                 if gf[k3] == 0.0 && gc[k3] == 0.0 {
@@ -1049,55 +1170,95 @@ fn vcr_pass(
                 let under = u.chroma_level * (c2[0] * cs[0] - c2[1] * cs[1]);
                 acc += gf[k3] * rf[s] + gc[k3] * under;
             }
-            mag[y * n + gx] = [acc, a[0]];
+            mag[out_row + gx] = [acc, a[0]];
         }
     }
 
-    // Pass 4: vcr_play
+    // Pass 4: vcr_play (clamp-free interior loop, zero-noise skip, zero-lerp skip).
     let r = u.reach;
+    let ru = r.max(0) as usize;
     let taps_len = (2 * r + 1) as usize;
     let last = n as i32 - 1;
+    let inv_max_spacing = 1.0 / u.max_spacing;
+    let lv_max = (u.levels - 1) as f32;
+    let l0_max = u.levels - 2;
+    let has_noise = u.noise != 0.0;
     for y in 0..rows {
         let row = y * n;
-        let head = lines[y].head as usize;
+        let head_bank = if lines[y].head == 0 { bank0 } else { bank1 };
+        let mag_row = &mag[row..row + n];
         for i in 0..n {
-            let d = mag[row + i][1];
-            let lv = clamp_f(d / u.max_spacing, 0.0, 1.0).sqrt() * (u.levels - 1) as f32;
-            let l0 = (lv.floor() as usize).min(u.levels - 2);
+            let d = mag_row[i][1];
+            let lv = clamp_f(d * inv_max_spacing, 0.0, 1.0).sqrt() * lv_max;
+            let l0 = (lv.floor() as usize).min(l0_max);
             let t = lv - l0 as f32;
-            let k0 = (head * u.levels + l0) * taps_len;
-            let k1 = k0 + taps_len;
+            let k0 = l0 * taps_len;
+            let w0 = &head_bank[k0..k0 + taps_len];
             let mut acc = 0.0_f32;
-            for k in -r..=r {
-                let j = (i as i32 - k).clamp(0, last) as usize;
-                let idx = (k + r) as usize;
-                let w = mix(bank[k0 + idx], bank[k1 + idx], t);
-                acc += w * mag[row + j][0];
+            if i >= ru && i + ru < n {
+                let base = i + ru;
+                if t == 0.0 {
+                    for idx in 0..taps_len {
+                        acc += w0[idx] * mag_row[base - idx][0];
+                    }
+                } else {
+                    let w1 = &head_bank[k0 + taps_len..k0 + 2 * taps_len];
+                    for idx in 0..taps_len {
+                        let w = w0[idx] + (w1[idx] - w0[idx]) * t;
+                        acc += w * mag_row[base - idx][0];
+                    }
+                }
+            } else {
+                let w1 = &head_bank[k0 + taps_len..k0 + 2 * taps_len];
+                for k in -r..=r {
+                    let j = (i as i32 - k).clamp(0, last) as usize;
+                    let idx = (k + r) as usize;
+                    let w = mix(w0[idx], w1[idx], t);
+                    acc += w * mag_row[j][0];
+                }
             }
-            acc += u.noise * gaussn(u.seed ^ 0x51, u.field, i as i32, y as i32);
+            if has_noise {
+                acc += u.noise * gaussn(u.seed ^ 0x51, u.field, i as i32, y as i32);
+            }
             pb[row + i] = acc;
         }
     }
 
-    // Pass 5: vcr_fmband
+    // Pass 5: vcr_fmband (clamp-free interior slice loop).
     let fm_r = u.fm_reach;
+    let fm_ru = fm_r.max(0) as usize;
+    let fm_len = (2 * fm_r + 1) as usize;
+    let fm_slice = &fm_taps[..fm_len];
     for y in 0..rows {
         let row = y * n;
+        let pb_row = &pb[row..row + n];
+        let zb_row = &mut zb[row..row + n];
         for i in 0..n {
             let mut ar = 0.0_f32;
             let mut ai = 0.0_f32;
-            for k in -fm_r..=fm_r {
-                let j = (i as i32 - k).clamp(0, last) as usize;
-                let tp = fm_taps[(k + fm_r) as usize];
-                let p = pb[row + j];
-                ar += tp[0] * p;
-                ai += tp[1] * p;
+            if i >= fm_ru && i + fm_ru < n {
+                let base = i + fm_ru;
+                for idx in 0..fm_len {
+                    let tp = fm_slice[idx];
+                    let p = pb_row[base - idx];
+                    ar += tp[0] * p;
+                    ai += tp[1] * p;
+                }
+            } else {
+                for k in -fm_r..=fm_r {
+                    let j = (i as i32 - k).clamp(0, last) as usize;
+                    let tp = fm_slice[(k + fm_r) as usize];
+                    let p = pb_row[j];
+                    ar += tp[0] * p;
+                    ai += tp[1] * p;
+                }
             }
-            zb[row + i] = [ar, ai];
+            zb_row[i] = [ar, ai];
         }
     }
 
-    // Pass 6: vcr_line
+    // Pass 6: vcr_line (reuses precomputed `cu_sincos`).
+    let inv_tau_dt = 1.0 / tau_dt;
     for y in 0..rows {
         let row = y * n;
         let mut prev = zb[row];
@@ -1113,7 +1274,7 @@ fn vcr_pass(
             let c = zb[row + i];
             let dphi = (prev[0] * c[1] - prev[1] * c[0]).atan2(prev[0] * c[0] + prev[1] * c[1]);
             prev = c;
-            let mhz = clamp_f(dphi / (TAU * u.dt), 1.0, 7.5);
+            let mhz = clamp_f(dphi * inv_tau_dt, 1.0, 7.5);
             luma[row + i] = (mhz - 3.4) * 140.0 - 40.0;
             let mag_c = (c[0] * c[0] + c[1] * c[1]).sqrt();
             env += u.doc_step * (mag_c - env);
@@ -1190,11 +1351,13 @@ fn vcr_pass(
         let boost = lines[y].color_boost;
         let rise = lines[y].color_noise;
         for i in 0..n {
-            let (sa, ca) = (u.cu_step * i as f32).sin_cos();
+            let (sa, ca) = cu_sincos[i];
             let cs = quarter(ca, sa, q);
             let mut x = pb[row + i];
-            if boost != 1.0 {
+            if boost != 1.0 && has_noise {
                 x = boost * x - (boost - rise) * u.noise * gaussn(u.seed ^ 0x51, u.field, i as i32, y as i32);
+            } else if boost != 1.0 {
+                x = boost * x;
             }
             chroma[row + i] = [x * cs[0], -x * cs[1]];
         }
@@ -1295,20 +1458,26 @@ fn vcr_pass(
     }
 
     // Pass 8: vcr_out
-    let mut out = vec![[0.0_f32; 3]; src_w * src_h];
+    out_rgb.resize(src_w * src_h, [0.0; 3]);
+    if rows < src_h {
+        out_rgb[rows * src_w..src_w * src_h].fill([0.0; 3]);
+    }
+    let inv_dt = 1.0 / u.dt;
     for y in 0..rows {
         let rc = color[y];
+        let luma_row = y * n;
+        let out_row = y * src_w;
         for gx in 0..src_w {
             let tm0 = ACT_S + gx as f32 * u.us_per_pixel;
-            let n0 = (tm0 / u.dt).floor() as i32;
-            let mut n1 = (n0 + 1).max(((tm0 + u.us_per_pixel) / u.dt).floor() as i32);
+            let n0 = (tm0 * inv_dt).floor() as i32;
+            let mut n1 = (n0 + 1).max(((tm0 + u.us_per_pixel) * inv_dt).floor() as i32);
             n1 = n1.min(n as i32);
             let mut ire = 0.0_f32;
             let mut cx = 0.0_f32;
             let mut cy = 0.0_f32;
             for i in n0..n1 {
                 let ii = i.max(0) as usize;
-                let mut v = luma[y * n + ii];
+                let mut v = luma[luma_row + ii];
                 if v > 5000.0 {
                     v -= 10_000.0;
                     if u.doc {
@@ -1326,53 +1495,68 @@ fn vcr_pass(
                     }
                 }
                 ire += v;
-                cx += combed[y * n + ii][0];
-                cy += combed[y * n + ii][1];
+                cx += combed[luma_row + ii][0];
+                cy += combed[luma_row + ii][1];
             }
             let cnt = (n1 - n0).max(1) as f32;
-            ire /= cnt;
-            cx /= cnt;
-            cy /= cnt;
+            let inv_cnt = 1.0 / cnt;
+            ire *= inv_cnt;
+            cx *= inv_cnt;
+            cy *= inv_cnt;
             let iq0 = (cx * rc[0] - cy * rc[1]) * rc[2];
             let iq1 = (cx * rc[1] + cy * rc[0]) * rc[2];
-            let rgb = yiq2rgb([(ire - 7.5) / 92.5, iq0, iq1]);
-            out[y * src_w + gx] = [
+            let rgb = yiq2rgb([(ire - 7.5) * (1.0 / 92.5), iq0, iq1]);
+            out_rgb[out_row + gx] = [
                 rgb[0].clamp(0.0, 1.0),
                 rgb[1].clamp(0.0, 1.0),
                 rgb[2].clamp(0.0, 1.0),
             ];
         }
     }
-    out
 }
 
-fn run_vcr_chain(
+fn fill_pic_from_src(dst: &mut Vec<[f32; 3]>, src: &Image) {
+    dst.clear();
+    dst.reserve(src.rgba.len() / 4);
+    for p in src.rgba.chunks_exact(4) {
+        dst.push([
+            p[0] as f32 * (1.0 / 255.0),
+            p[1] as f32 * (1.0 / 255.0),
+            p[2] as f32 * (1.0 / 255.0),
+        ]);
+    }
+}
+
+fn run_vcr_chain_into(
     src: &Image,
     plan: &VcrFieldPlan,
     settings: &GlitchSettings,
     raster: &Raster,
     field: u32,
-) -> Vec<[f32; 3]> {
-    let fm_taps = vcr::fm_band_taps();
-    let mut cur: Vec<[f32; 3]> = src
-        .rgba
-        .chunks_exact(4)
-        .map(|p| [p[0] as f32 * (1.0 / 255.0), p[1] as f32 * (1.0 / 255.0), p[2] as f32 * (1.0 / 255.0)])
-        .collect();
+    scratch: &mut CpuScratch,
+) {
+    let mut cur = std::mem::take(&mut scratch.pic_a);
+    let mut nxt = std::mem::take(&mut scratch.pic_b);
+    fill_pic_from_src(&mut cur, src);
     let (w, h) = (src.width as usize, src.height as usize);
     for generation in &plan.earlier {
-        cur = vcr_pass(w, h, &cur, generation, true, raster, field, &fm_taps);
+        vcr_pass(w, h, &cur, &mut nxt, generation, true, raster, field, scratch);
+        std::mem::swap(&mut cur, &mut nxt);
     }
     vcr_pass(
         w,
         h,
         &cur,
+        &mut nxt,
         plan,
         settings.flag("dropout_compensation"),
         raster,
         field,
-        &fm_taps,
-    )
+        scratch,
+    );
+    // Leave final image in `scratch.pic_a` and reusable spare in `scratch.pic_b`.
+    scratch.pic_a = nxt;
+    scratch.pic_b = cur;
 }
 
 // ============================================================================
@@ -1518,47 +1702,105 @@ fn composite_at(u: &GlitchU, pic: &[[f32; 3]], line: i32, t_in: f32, cs: [f32; 2
     [yiq[0], u.sig_color * (yiq[1] * cs[0] + yiq[2] * cs[1])]
 }
 
-fn decode_composite(u: &GlitchU, pic: &[[f32; 3]], sig_taps: &[f32], noise: f32, line: i32, u_pos: f32) -> [f32; 3] {
-    let n0 = (u_pos / u.sample_us).floor() as i32;
-    let base = TAU * ((line + (u.field_number % 3) as i32) % 3) as f32 / 3.0;
-    let mut phase = [[0.0_f32; 2]; 6];
-    for k in 0..6 {
-        let a = base + TAU * k as f32 / 6.0;
-        phase[k] = [a.cos(), a.sin()];
+#[inline]
+fn eval_composite_sample(
+    u: &GlitchU,
+    pic: &[[f32; 3]],
+    line: i32,
+    n: i32,
+    cs: [f32; 2],
+    need_noise: bool,
+) -> [f32; 3] {
+    let t = (n as f32 + 0.5) * u.sample_us;
+    let mut c = composite_at(u, pic, line, t, cs);
+    if u.ghost_level != 0.0 {
+        let mut tg = t - u.ghost_delay;
+        let mut ghost_line = line;
+        if tg < 0.0 {
+            tg += u.line_us;
+            ghost_line = (ghost_line - 1 + u.total_lines) % u.total_lines;
+        }
+        let gcs = [
+            cs[0] * u.ghost_cos - cs[1] * u.ghost_sin,
+            cs[1] * u.ghost_cos + cs[0] * u.ghost_sin,
+        ];
+        let g = composite_at(u, pic, ghost_line, tg, gcs);
+        c[0] += u.ghost_level * (g[0] - ire2y(0.0));
+        c[1] += u.ghost_level * g[1];
     }
+    let g_nz = if need_noise {
+        gauss_u32(u.seed ^ 0x51ab3, u.field_index, n as u32, line as u32)
+    } else {
+        0.0
+    };
+    [c[0], c[1], g_nz]
+}
+
+fn ensure_composite_line(
+    u: &GlitchU,
+    pic: &[[f32; 3]],
+    phase_lut: &[[[f32; 2]; 6]; 3],
+    line: i32,
+    need_noise: bool,
+    scratch: &mut CpuScratch,
+) {
+    if scratch.comp_line_id == line && (scratch.comp_has_noise || !need_noise) {
+        return;
+    }
+    let n_lo = ((ACT_S / u.sample_us).floor() as i32) - u.sig_before - 2;
+    let n_hi = (((ACT_S + ACT_L) / u.sample_us).floor() as i32) + SIG_AFTER + 2;
+    let span = (n_hi - n_lo + 1).max(0) as usize;
+    let p_row = ((line + (u.field_number % 3) as i32).rem_euclid(3)) as usize;
+    let phase = &phase_lut[p_row];
+
+    scratch.comp_buf.resize(span, [0.0; 3]);
+    for idx in 0..span {
+        let n = n_lo + idx as i32;
+        let cs = phase[n.rem_euclid(SIG_CYCLE) as usize];
+        scratch.comp_buf[idx] = eval_composite_sample(u, pic, line, n, cs, need_noise);
+    }
+    scratch.comp_line_id = line;
+    scratch.comp_has_noise = need_noise;
+    scratch.comp_n_lo = n_lo;
+    scratch.comp_n_hi = n_hi;
+}
+
+fn decode_composite_cached(
+    u: &GlitchU,
+    pic: &[[f32; 3]],
+    sig_taps: &[f32],
+    phase_lut: &[[[f32; 2]; 6]; 3],
+    noise: f32,
+    line: i32,
+    u_pos: f32,
+    scratch: &mut CpuScratch,
+) -> [f32; 3] {
+    let need_noise = noise > 0.0;
+    ensure_composite_line(u, pic, phase_lut, line, need_noise, scratch);
+
+    let n0 = (u_pos / u.sample_us).floor() as i32;
+    let p_row = ((line + (u.field_number % 3) as i32).rem_euclid(3)) as usize;
+    let phase = &phase_lut[p_row];
+    let n_lo = scratch.comp_n_lo;
+    let n_hi = scratch.comp_n_hi;
+    let comp_buf = &scratch.comp_buf;
     let mut sum = [0.0_f32; 3];
     for m in -u.sig_before..=SIG_AFTER {
         let n = n0 + m;
-        let t = (n as f32 + 0.5) * u.sample_us;
         let cs = phase[n.rem_euclid(SIG_CYCLE) as usize];
-        let mut c = composite_at(u, pic, line, t, cs);
-        if u.ghost_level != 0.0 {
-            let mut tg = t - u.ghost_delay;
-            let mut ghost_line = line;
-            if tg < 0.0 {
-                tg += u.line_us;
-                ghost_line = (ghost_line - 1 + u.total_lines) % u.total_lines;
-            }
-            let gcs = [
-                cs[0] * u.ghost_cos - cs[1] * u.ghost_sin,
-                cs[1] * u.ghost_cos + cs[0] * u.ghost_sin,
-            ];
-            let g = composite_at(u, pic, ghost_line, tg, gcs);
-            c[0] += u.ghost_level * (g[0] - ire2y(0.0));
-            c[1] += u.ghost_level * g[1];
-        }
-        let nz = if noise > 0.0 {
-            noise * gauss_u32(u.seed ^ 0x51ab3, u.field_index, n as u32, line as u32)
+        let s = if n >= n_lo && n <= n_hi {
+            comp_buf[(n - n_lo) as usize]
         } else {
-            0.0
+            eval_composite_sample(u, pic, line, n, cs, need_noise)
         };
+        let nz = if need_noise { noise * s[2] } else { 0.0 };
         let i = (m + SIG_LEFT) as usize;
         let luma_y = sig_taps[i];
         let chroma_y = sig_taps[i + SIG_SPAN];
         let luma_c = sig_taps[i + 2 * SIG_SPAN];
         let chroma_c = sig_taps[i + 3 * SIG_SPAN];
-        sum[0] += (c[0] + nz) * luma_y + u.sig_burst * c[1] * luma_c;
-        let col_s = 2.0 * (u.sig_burst * (c[0] * chroma_y + c[1] * chroma_c) + nz * chroma_y);
+        sum[0] += (s[0] + nz) * luma_y + u.sig_burst * s[1] * luma_c;
+        let col_s = 2.0 * (u.sig_burst * (s[0] * chroma_y + s[1] * chroma_c) + nz * chroma_y);
         sum[1] += cs[0] * col_s;
         sum[2] += cs[1] * col_s;
     }
@@ -1566,21 +1808,31 @@ fn decode_composite(u: &GlitchU, pic: &[[f32; 3]], sig_taps: &[f32], noise: f32,
 }
 
 /// Run the real VCR (if enabled in `plan`) + TV Receiver (`glitch.wgsl`) on CPU.
+#[allow(dead_code)]
 pub fn run_glitch(src: &Image, plan: &FieldPlan) -> Image {
+    let mut scratch = CpuScratch::default();
+    run_glitch_with_scratch(src, plan, &mut scratch)
+}
+
+/// Reusable-scratch entry point for `run_glitch` (zero per-frame VCR/composite heap churn).
+pub fn run_glitch_with_scratch(src: &Image, plan: &FieldPlan, scratch: &mut CpuScratch) -> Image {
     let raster = plan.raster;
     let rows = &plan.rows;
     if rows.len() != src.height as usize || rows.is_empty() {
         return src.clone();
     }
+    scratch.comp_line_id = -1;
+    scratch.comp_has_noise = false;
+
     let s = &plan.settings;
-    let pic: Vec<[f32; 3]> = match &plan.vcr {
-        Some(vp) => run_vcr_chain(src, vp, s, &raster, plan.field_index),
-        None => src
-            .rgba
-            .chunks_exact(4)
-            .map(|p| [p[0] as f32 * (1.0 / 255.0), p[1] as f32 * (1.0 / 255.0), p[2] as f32 * (1.0 / 255.0)])
-            .collect(),
-    };
+    match &plan.vcr {
+        Some(vp) => run_vcr_chain_into(src, vp, s, &raster, plan.field_index, scratch),
+        None => {
+            let mut buf = std::mem::take(&mut scratch.pic_a);
+            fill_pic_from_src(&mut buf, src);
+            scratch.pic_a = buf;
+        }
+    }
 
     let width = src.width;
     let k = draw_constants(s, &raster);
@@ -1631,6 +1883,19 @@ pub fn run_glitch(src: &Image, plan: &FieldPlan) -> Image {
         sig_before: signal.taps_before() as i32,
     };
 
+    // Precompute the 3×6 subcarrier phase LUT once per frame (replaces width*height*6 trig calls).
+    let mut phase_lut = [[[0.0_f32; 2]; 6]; 3];
+    for r in 0..3 {
+        let base = TAU * r as f32 / 3.0;
+        for c in 0..6 {
+            let (sn, cs) = (base + TAU * c as f32 / 6.0).sin_cos();
+            phase_lut[r][c] = [cs, sn];
+        }
+    }
+
+    // Move `pic_a` out temporarily so `scratch` can be mutably borrowed by composite/noise caches.
+    let pic = std::mem::take(&mut scratch.pic_a);
+
     // Pass 1: glitch_gate
     let mut gate = vec![[0.0_f32; 2]; u.active_lines];
     let gate_scale = (GATE_E - GATE_S) / ((BURST_E - BURST_S) * 16.0);
@@ -1651,7 +1916,7 @@ pub fn run_glitch(src: &Image, plan: &FieldPlan) -> Image {
         }
         gx *= gate_scale;
         gy *= gate_scale;
-        let n = rw.noise_ire / 92.5 * u.gate_noise;
+        let n = rw.noise_ire * (1.0 / 92.5) * u.gate_noise;
         if n > 0.0 {
             gx += gauss_u32(u.seed, u.field_index, y as u32, 101) * n;
             gy += gauss_u32(u.seed, u.field_index, y as u32, 102) * n;
@@ -1694,10 +1959,31 @@ pub fn run_glitch(src: &Image, plan: &FieldPlan) -> Image {
     }
 
     // Pass 3: glitch_compose
+    let inv_sqrt_ti = 1.0 / (u.taps_i as f32).sqrt();
+    let inv_sqrt_tq = 1.0 / (u.taps_q as f32).sqrt();
     let mut dst = vec![0u8; u.width * u.active_lines * 4];
     for gy in 0..u.active_lines {
         let rw = &rows[gy];
         let rc = color[gy];
+        let row_n = rw.noise_ire * (1.0 / 92.5);
+        let row_sig_n = row_n * u.sig_noise;
+
+        // Precompute chroma noise taps once per row (eliminates (taps_i+taps_q) duplicate gauss_u32 calls/px).
+        if rw.noise_ire > 0.0 && !u.tv_input {
+            let ni_len = u.width + u.taps_i;
+            let nq_len = u.width + u.taps_q;
+            scratch.row_ni.resize(ni_len, 0.0);
+            scratch.row_nq.resize(nq_len, 0.0);
+            let gy_i = (gy * 3 + 1) as u32;
+            let gy_q = (gy * 3 + 2) as u32;
+            for x in 0..ni_len {
+                scratch.row_ni[x] = gauss_u32(u.seed ^ 0x1234, u.field_index, x as u32, gy_i);
+            }
+            for x in 0..nq_len {
+                scratch.row_nq[x] = gauss_u32(u.seed ^ 0x4321, u.field_index, x as u32, gy_q);
+            }
+        }
+
         for gx in 0..u.width {
             let tm = rw.u0 + ACT_S + (gx as f32 + 0.5) * u.us_per_pixel;
             let (line, u_pos) = locate(rw, tm, u.total_lines);
@@ -1721,7 +2007,16 @@ pub fn run_glitch(src: &Image, plan: &FieldPlan) -> Image {
 
             let composite = u.tv_input && is_picture;
             if composite {
-                yiq = decode_composite(&u, &pic, &sig_taps, rw.noise_ire / 92.5 * u.sig_noise, line, u_pos);
+                yiq = decode_composite_cached(
+                    &u,
+                    &pic,
+                    &sig_taps,
+                    &phase_lut,
+                    row_sig_n,
+                    line,
+                    u_pos,
+                    scratch,
+                );
             }
 
             if u.ghost_level != 0.0 && !composite {
@@ -1746,21 +2041,20 @@ pub fn run_glitch(src: &Image, plan: &FieldPlan) -> Image {
                 yiq[2] *= u.picture_gain;
             }
 
-            yiq[0] += rw.hum_ire / 92.5;
+            yiq[0] += rw.hum_ire * (1.0 / 92.5);
 
             if rw.noise_ire > 0.0 && !composite {
-                let n = rw.noise_ire / 92.5;
-                yiq[0] += gauss_u32(u.seed, u.field_index, gx as u32, (gy * 3) as u32) * n;
+                yiq[0] += gauss_u32(u.seed, u.field_index, gx as u32, (gy * 3) as u32) * row_n;
                 let mut ni = 0.0_f32;
+                for &v in &scratch.row_ni[gx..gx + u.taps_i] {
+                    ni += v;
+                }
                 let mut nq = 0.0_f32;
-                for k in 0..u.taps_i {
-                    ni += gauss_u32(u.seed ^ 0x1234, u.field_index, (gx + k) as u32, (gy * 3 + 1) as u32);
+                for &v in &scratch.row_nq[gx..gx + u.taps_q] {
+                    nq += v;
                 }
-                for k in 0..u.taps_q {
-                    nq += gauss_u32(u.seed ^ 0x4321, u.field_index, (gx + k) as u32, (gy * 3 + 2) as u32);
-                }
-                yiq[1] += ni / (u.taps_i as f32).sqrt() * n * 0.35;
-                yiq[2] += nq / (u.taps_q as f32).sqrt() * n * 0.25;
+                yiq[1] += ni * inv_sqrt_ti * row_n * 0.35;
+                yiq[2] += nq * inv_sqrt_tq * row_n * 0.25;
             }
 
             let iq0 = (yiq[1] * rc[0] - yiq[2] * rc[1]) * rc[2];
@@ -1781,5 +2075,8 @@ pub fn run_glitch(src: &Image, plan: &FieldPlan) -> Image {
             store_rgba_u8(&mut dst, u.width, gx, gy, [rgb[0], rgb[1], rgb[2], 1.0]);
         }
     }
+
+    // Return `pic` buffer to scratch for reuse next frame.
+    scratch.pic_a = pic;
     Image::new(width, raster.active_lines as u32, dst)
 }

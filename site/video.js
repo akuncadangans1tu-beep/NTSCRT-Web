@@ -30,7 +30,7 @@ export function isVideoFile(file) {
 
 export function createFrameGrabber() {
   const canvas = document.createElement("canvas");
-  const ctx = canvas.getContext("2d", { willReadFrequently: true });
+  const ctx = canvas.getContext("2d", { alpha: false, willReadFrequently: true });
   return {
     grab(video, maxEdge = 1280) {
       const vw = video.videoWidth || 0;
@@ -365,6 +365,7 @@ export async function exportVideoOffline({
 
     const frameDurUs = Math.round(1_000_000 / fps);
     const keyframeEvery = Math.max(1, Math.round(fps * 2));
+    let lastYieldMs = performance.now();
 
     for (let i = 0; i < totalFrames; i++) {
       if (signal?.aborted) throw new DOMException("Export cancelled", "AbortError");
@@ -516,8 +517,13 @@ export async function exportVideoOffline({
         etaSec,
       });
 
-      // Yield a tick so progress bar updates and Cancel responds immediately.
-      await new Promise((r) => setTimeout(r, 0));
+      // Yield periodically (~40 Hz) so progress bar updates and Cancel responds
+      // without paying Chromium's >=4ms clamped setTimeout penalty on every fast frame.
+      const nowYield = performance.now();
+      if (nowYield - lastYieldMs >= 25) {
+        lastYieldMs = nowYield;
+        await new Promise((r) => setTimeout(r, 0));
+      }
     }
 
     if (videoEncodeErr) throw videoEncodeErr;

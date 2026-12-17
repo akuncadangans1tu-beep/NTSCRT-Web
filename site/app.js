@@ -185,8 +185,6 @@ function updateTabDots() {
 }
 
 function updatePipelineStrip(stats) {
-  const strip = $("pipeline-strip");
-  strip.replaceChildren();
   const c = state.config;
   const vcrOn = Boolean(c.glitch.enabled && Number(c.glitch.values[state.meta.vcr_id] ?? 0) >= 0.5);
   const items = [
@@ -199,19 +197,33 @@ function updatePipelineStrip(stats) {
     ["Glitch", c.glitch.enabled],
     ["CRT", c.shader.enabled && Boolean(c.shader.preset)],
   ];
-  items.forEach(([label, on], i) => {
-    if (i > 0) strip.appendChild(el("span", { class: "pipe-arrow", text: "›" }));
-    strip.appendChild(el("span", { class: on ? "pipe-chip on" : "pipe-chip", text: label }));
-  });
+  const stripKey = items.map(([, on]) => (on ? "1" : "0")).join("");
+  if (state._lastStripKey !== stripKey) {
+    state._lastStripKey = stripKey;
+    const strip = $("pipeline-strip");
+    strip.replaceChildren();
+    items.forEach(([label, on], i) => {
+      if (i > 0) strip.appendChild(el("span", { class: "pipe-arrow", text: "›" }));
+      strip.appendChild(el("span", { class: on ? "pipe-chip on" : "pipe-chip", text: label }));
+    });
+  }
   if (stats) {
-    $("stat-dims").textContent = `${stats.source_width}×${stats.source_height} → ${stats.input_width}×${stats.input_height} → ${stats.render_width}×${stats.render_height} (${stats.render_multiple}×)`;
+    const dimsText = `${stats.source_width}×${stats.source_height} → ${stats.input_width}×${stats.input_height} → ${stats.render_width}×${stats.render_height} (${stats.render_multiple}×)`;
+    if (state._lastDimsText !== dimsText) {
+      state._lastDimsText = dimsText;
+      $("stat-dims").textContent = dimsText;
+    }
     const modeTag =
       stats.mode === "webgl2-compat"
         ? "WebGL2+CPU"
         : stats.mode === "webgpu-software"
           ? "WebGPU SW"
           : "WebGPU";
-    $("stat-perf").textContent = `${modeTag} · CPU ${stats.cpu_ms}ms`;
+    const perfText = `${modeTag} · CPU ${stats.cpu_ms}ms`;
+    if (state._lastPerfText !== perfText) {
+      state._lastPerfText = perfText;
+      $("stat-perf").textContent = perfText;
+    }
   }
 }
 
@@ -1307,6 +1319,14 @@ function clearVideoMode() {
     state.video = null;
   }
   state.videoLastRenderedTime = -1;
+  state._lastTrimKey = null;
+  state._lastVidDur = -1;
+  state._lastVidTime = null;
+  state._lastVidName = null;
+  state._lastVidPlaying = null;
+  state._lastVidLoop = null;
+  state._lastVidMuted = null;
+  state._lastFrameInput = null;
   $("video-transport").hidden = true;
   $("btn-export-video").hidden = true;
   $("btn-export").textContent = "Export PNG";
@@ -1320,12 +1340,15 @@ function updateTrimBarUI() {
   const dur = Math.max(0.001, state.video.duration);
   const lo = Math.max(0, Math.min(dur, state.videoTrimIn));
   const hi = Math.max(lo, Math.min(dur, state.videoTrimOut || dur));
-  const leftPct = (lo / dur) * 100;
-  const widthPct = Math.max(0.5, ((hi - lo) / dur) * 100);
+  const leftPct = ((lo / dur) * 100).toFixed(3);
+  const widthPct = Math.max(0.5, ((hi - lo) / dur) * 100).toFixed(3);
+  const isTrimmed = lo > 0.02 || hi < dur - 0.02;
+  const trimKey = `${leftPct}|${widthPct}|${isTrimmed ? 1 : 0}`;
+  if (state._lastTrimKey === trimKey) return;
+  state._lastTrimKey = trimKey;
   const rangeEl = $("vid-trim-range");
   rangeEl.style.left = `${leftPct}%`;
   rangeEl.style.width = `${widthPct}%`;
-  const isTrimmed = lo > 0.02 || hi < dur - 0.02;
   $("vid-clear-trim").hidden = !isTrimmed;
 }
 
@@ -1340,24 +1363,42 @@ function updateVideoTransportUI() {
   const cur = Math.max(0, v.video.currentTime || 0);
   const dur = v.duration || 0;
   const seek = $("vid-seek");
-  seek.max = String(Math.max(0.01, dur));
+  if (state._lastVidDur !== dur) {
+    state._lastVidDur = dur;
+    seek.max = String(Math.max(0.01, dur));
+  }
   if (document.activeElement !== seek) {
     seek.value = String(Math.min(dur || 0, cur));
   }
-  $("vid-time").textContent = `${formatTime(cur)} / ${formatTime(dur)}`;
-  $("vid-name").textContent = `${v.name} · ${v.width}×${v.height}`;
-  const playBtn = $("vid-play");
-  playBtn.textContent = state.videoPlaying ? "❚❚ Pause" : "▶ Play";
-  playBtn.classList.toggle("playing", state.videoPlaying);
-
-  const loopBtn = $("vid-loop");
-  loopBtn.classList.toggle("active", state.videoLoop);
-  loopBtn.setAttribute("aria-pressed", String(state.videoLoop));
-
-  const muteBtn = $("vid-mute");
-  muteBtn.textContent = state.videoMuted ? "Muted" : "Audio";
-  muteBtn.classList.toggle("active", !state.videoMuted);
-  muteBtn.setAttribute("aria-pressed", String(!state.videoMuted));
+  const timeText = `${formatTime(cur)} / ${formatTime(dur)}`;
+  if (state._lastVidTime !== timeText) {
+    state._lastVidTime = timeText;
+    $("vid-time").textContent = timeText;
+  }
+  const nameText = `${v.name} · ${v.width}×${v.height}`;
+  if (state._lastVidName !== nameText) {
+    state._lastVidName = nameText;
+    $("vid-name").textContent = nameText;
+  }
+  if (state._lastVidPlaying !== state.videoPlaying) {
+    state._lastVidPlaying = state.videoPlaying;
+    const playBtn = $("vid-play");
+    playBtn.textContent = state.videoPlaying ? "❚❚ Pause" : "▶ Play";
+    playBtn.classList.toggle("playing", state.videoPlaying);
+  }
+  if (state._lastVidLoop !== state.videoLoop) {
+    state._lastVidLoop = state.videoLoop;
+    const loopBtn = $("vid-loop");
+    loopBtn.classList.toggle("active", state.videoLoop);
+    loopBtn.setAttribute("aria-pressed", String(state.videoLoop));
+  }
+  if (state._lastVidMuted !== state.videoMuted) {
+    state._lastVidMuted = state.videoMuted;
+    const muteBtn = $("vid-mute");
+    muteBtn.textContent = state.videoMuted ? "Muted" : "Audio";
+    muteBtn.classList.toggle("active", !state.videoMuted);
+    muteBtn.setAttribute("aria-pressed", String(!state.videoMuted));
+  }
 
   updateTrimBarUI();
 }
@@ -1374,7 +1415,10 @@ function pushCurrentVideoFrame(renderImmediately = false) {
   state.sourceSize = { width: grabbed.width, height: grabbed.height };
   state.config.frame = frameIdx;
   state.config.glitch.time = t;
-  $("frame-input").value = String(frameIdx);
+  if (state._lastFrameInput !== frameIdx) {
+    state._lastFrameInput = frameIdx;
+    $("frame-input").value = String(frameIdx);
+  }
 
   try {
     state.currentStep = `set_source_rgba(video:${grabbed.width}x${grabbed.height}@f${frameIdx})`;
@@ -1952,6 +1996,7 @@ function bindEvents() {
   $("frame-input").addEventListener("input", (e) => {
     if (!state.config) return;
     state.config.frame = Math.max(0, Math.floor(Number(e.target.value) || 0));
+    state._lastFrameInput = state.config.frame;
     scheduleRender();
   });
 
