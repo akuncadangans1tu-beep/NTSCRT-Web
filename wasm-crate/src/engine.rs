@@ -36,6 +36,7 @@ use wasm_bindgen::JsCast;
 use web_sys::{Document, HtmlCanvasElement};
 
 use crate::cpu_compute;
+use crate::howl::{self, HowlSettings};
 use crate::meta::ShaderParamMeta;
 
 const BLIT_WGSL: &str = include_str!("blit.wgsl");
@@ -61,6 +62,15 @@ pub struct RenderConfig {
     pub downscale: Option<DownscaleConfig>,
     pub glitch: Option<GlitchConfig>,
     pub shader: Option<ShaderConfig>,
+    pub howl: Option<HowlConfig>,
+}
+
+/// Screen Loop (Howlaround): the feedback pass's knobs and still length.
+#[derive(Clone, Debug, Deserialize)]
+pub struct HowlConfig {
+    pub enabled: bool,
+    pub values: Option<BTreeMap<String, f64>>,
+    pub seconds: Option<f64>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -243,6 +253,56 @@ struct LoadedChain {
     params_meta: Vec<ShaderParamMeta>,
 }
 
+/// A Screen Loop render: the camera's settings and the whole render's length
+/// in seconds (what a move spans and a loop repeats over). Upstream
+/// `howl/feedback.rs::HowlRender`.
+#[derive(Clone, Debug)]
+struct HowlRender {
+    settings: HowlSettings,
+    length: f64,
+}
+
+/// The Screen Loop's live state: the ring of TV pictures plus the feed
+/// pipeline (upstream `howl/feedback.rs::HowlState`, minus the compute
+/// kernels — the camera runs on CPU — the loop's private chain copy, and
+/// the burned-in counter, which needs font files wasm doesn't have).
+struct HowlState {
+    render: HowlRender,
+    ring: Vec<wgpu::Texture>,
+    feedback_size: (u32, u32),
+    chain_input_size: (u32, u32),
+    frame: usize,
+    /// How many frames back the camera's TV picture is: the delay, or one
+    /// while the run-up builds the tunnel.
+    lag: usize,
+    exposure: f64,
+    /// The exposure meter's last reading: (the room's luma, the camera's).
+    measured: Option<(f64, f64)>,
+    /// The no-CRT feed: nearest-neighbour enlarge into the ring.
+    blit_pipe: wgpu::RenderPipeline,
+    blit_bgl: wgpu::BindGroupLayout,
+    blit_sampler: wgpu::Sampler,
+}
+
+/// The feed when the CRT is off: a fullscreen-triangle copy, linear-clamp.
+/// (The CRT-on feed renders through the main chain instead.)
+const HOWL_BLIT_WGSL: &str = r#"
+struct VsOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+@vertex fn vs(@builtin(vertex_index) i: u32) -> VsOut {
+    var p = array<vec2<f32>, 3>(vec2(-1.0, -1.0), vec2(3.0, -1.0), vec2(-1.0, 3.0));
+    let xy = p[i];
+    return VsOut(vec4<f32>(xy, 0.0, 1.0), vec2<f32>(xy.x * 0.5 + 0.5, 0.5 - xy.y * 0.5));
+}
+@group(0) @binding(0) var src: texture_2d<f32>;
+@group(0) @binding(1) var samp: sampler;
+@fragment fn fs(v: VsOut) -> @location(0) vec4<f32> {
+    return textureSample(src, samp, v.uv);
+}
+"#;
+
 enum PipelineOut {
     Gpu(wgpu::Texture),
     CpuReady { tex: wgpu::Texture, cpu: Image },
@@ -287,6 +347,16 @@ pub struct WebEngine {
 
     // Loaded CRT shader pack (`librashader-runtime-wgpu` WGPU/WGSL).
     chain: Option<LoadedChain>,
+
+    // Screen Loop (Howlaround) feedback state; see the howl_* methods.
+    howl: Option<HowlState>,
+    /// The room the camera films: the source as it arrived (the pipeline's
+    /// source becomes the camera's picture each frame while the loop runs).
+    howl_scene: Option<Image>,
+    howl_scene_id: u64,
+    /// Settings/look/size key: changing it re-begins the loop and re-runs
+    /// the tunnel build (upstream's draft re-render on knob turns).
+    howl_key: String,
 
     // Source image & cached post-CPU textures.
     source_id: u64,
@@ -885,6 +955,10 @@ impl WebEngine {
             digital_renderer: DigitalVideoRenderer::new(),
             digital_crop_key: String::new(),
             chain: None,
+            howl: None,
+            howl_scene: None,
+            howl_scene_id: 0,
+            howl_key: String::new(),
             source_id: 0,
             source: None,
             prepared: None,
@@ -936,6 +1010,9 @@ impl WebEngine {
         self.source = Some(Image::new(width, height, rgba));
         self.prepared = None;
         self.compat_cache = None;
+        // A NEW source is the room again (or a fresh one): any filmed scene
+        // is stale, so the next howl_frame recaptures and rebuilds.
+        self.howl_scene = None;
         Ok(())
     }
 
@@ -944,6 +1021,561 @@ impl WebEngine {
     /// per-frame video uploads must NOT call it so codec history carries over.
     pub fn reset_digital_state(&mut self) {
         self.digital_renderer = DigitalVideoRenderer::new();
+    }
+
+    // ---------------- Screen Loop (Howlaround) ----------------
+    // Port of upstream `port/engine/src/howl/feedback.rs` to WebEngine: the
+    // TV-picture ring is fed by the same CRT chain the main render uses
+    // (upstream keeps a copy; same preset + same parameters = same picture),
+    // the camera and blur kernels run as exact CPU ports (`howl::cpu`), and
+    // the burned-in counter is omitted (no font files on wasm — upstream
+    // also burns in no counter when it finds no font).
+
+    /// The ring's size: a whole, even multiple of the chain input (odd
+    /// multiples make the glow shaders' scanlines jitter), about 1280 wide,
+    /// at most ~2048. Verbatim from upstream `howl/feedback.rs`.
+    fn feedback_size(chain_input: (u32, u32)) -> (u32, u32) {
+        let (w, h) = (chain_input.0.max(1), chain_input.1.max(1));
+        let mut k = 2u32.max(2 * (640.0 / w as f64).ceil() as u32);
+        while k > 1 && w * k > 2048 {
+            k -= 1;
+        }
+        (w * k, h * k)
+    }
+
+    /// The Mac reads its meter's mean as if it were BGRA (it's RGBA), so red
+    /// and blue trade weights; kept for the same hunting. Verbatim from
+    /// upstream `howl/feedback.rs`.
+    fn meter_luma(rgba: &[u8]) -> f64 {
+        let (mut r, mut g, mut b) = (0u64, 0u64, 0u64);
+        for p in rgba.chunks_exact(4) {
+            r += p[0] as u64;
+            g += p[1] as u64;
+            b += p[2] as u64;
+        }
+        let n = (rgba.len() / 4).max(1) as f64 * 255.0;
+        0.299 * (b as f64 / n) + 0.587 * (g as f64 / n) + 0.114 * (r as f64 / n)
+    }
+
+    /// Start a Screen Loop: the ring of TV pictures and the feed pipelines.
+    /// `chain_input` is the chain input's size (the Downscale's, else the
+    /// picture's). Upstream `howl_begin`, minus the compute kernels (the
+    /// camera runs on CPU) and the loop's private chain copy (we render the
+    /// loop's CRT from the main chain — same preset, same parameters).
+    fn howl_begin(&mut self, render: HowlRender, chain_input: (u32, u32)) -> Result<()> {
+        let fb = Self::feedback_size(chain_input);
+        let usage = wgpu::TextureUsages::RENDER_ATTACHMENT
+            | wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_SRC
+            | wgpu::TextureUsages::COPY_DST;
+        let ring: Vec<wgpu::Texture> = (0..=render.settings.delay())
+            .map(|_| make_texture(&self.device, fb, usage, "screen loop"))
+            .collect();
+        // The TV starts dark: nothing has gone round the loop yet.
+        let stride = (fb.0 * 4).div_ceil(256) * 256;
+        let mut black = vec![0u8; (stride as usize) * fb.1 as usize];
+        for line in black.chunks_exact_mut(stride as usize) {
+            for px in line[..fb.0 as usize * 4].chunks_exact_mut(4) {
+                px.copy_from_slice(&[0, 0, 0, 255]);
+            }
+        }
+        for t in &ring {
+            self.queue.write_texture(
+                t.as_image_copy(),
+                &black,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(stride),
+                    rows_per_image: Some(fb.1),
+                },
+                t.size(),
+            );
+        }
+        // The no-CRT feed: nearest-neighbour enlarge into the ring.
+        let module = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("screen loop blit"),
+            source: wgpu::ShaderSource::Wgsl(HOWL_BLIT_WGSL.into()),
+        });
+        let blit_bgl = self.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("screen loop blit bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let layout = self.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("screen loop blit layout"),
+            bind_group_layouts: &[Some(&blit_bgl)],
+            immediate_size: 0,
+        });
+        let blit_pipe = self.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("screen loop blit"),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: Some("vs"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some("fs"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        let blit_sampler = self.device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("screen loop sampler"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            ..Default::default()
+        });
+        let lag = render.settings.delay();
+        self.howl = Some(HowlState {
+            render,
+            ring,
+            feedback_size: fb,
+            chain_input_size: chain_input,
+            frame: 0,
+            lag,
+            exposure: 1.0,
+            measured: None,
+            blit_pipe,
+            blit_bgl,
+            blit_sampler,
+        });
+        Ok(())
+    }
+
+    /// Tear the loop down without touching the scene.
+    fn howl_drop(&mut self) {
+        self.howl = None;
+    }
+
+    /// Stop the Screen Loop, restoring the room (the scene the camera was
+    /// filming) as the pipeline's source — unless a NEW source arrived while
+    /// it ran (then that source stands). JS calls this when the toggle or
+    /// the preset turns the loop off.
+    pub fn howl_end(&mut self) {
+        self.howl_drop();
+        self.howl_key.clear();
+        if let Some(scene) = self.howl_scene.take() {
+            self.source_id = self.source_id.wrapping_add(1);
+            self.source = Some(scene);
+            self.prepared = None;
+            self.compat_cache = None;
+        }
+    }
+
+    /// Read a texture back as RGBA8 pixels (the export's readback path).
+    async fn read_texture_image(&mut self, tex: &wgpu::Texture) -> Result<Image> {
+        let (w, h) = (tex.width(), tex.height());
+        let row_bytes = w * 4;
+        let stride = row_bytes.div_ceil(256) * 256;
+        let need_bytes = (stride as u64) * (h as u64);
+        if !self.export_read_buf.as_ref().is_some_and(|(sz, _)| *sz == need_bytes) {
+            let buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("screen loop readback"),
+                size: need_bytes,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            self.export_read_buf = Some((need_bytes, buf));
+        }
+        let read_buf = &self.export_read_buf.as_ref().unwrap().1;
+        let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("screen loop readback"),
+        });
+        enc.copy_texture_to_buffer(
+            tex.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: read_buf,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(stride),
+                    rows_per_image: Some(h),
+                },
+            },
+            tex.size(),
+        );
+        self.queue.submit([enc.finish()]);
+
+        let (tx, rx) = oneshot::channel();
+        read_buf.slice(..).map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        let map_res = rx.await.map_err(|_| anyhow!("readback channel cancelled"))?;
+        map_res.map_err(|e| anyhow!("GPU buffer readback failed: {e:?}"))?;
+
+        let data = read_buf
+            .slice(..)
+            .get_mapped_range()
+            .map_err(|e| anyhow!("GPU buffer map failed: {e:?}"))?;
+        let mut rgba = Vec::with_capacity((row_bytes * h) as usize);
+        if stride == row_bytes {
+            rgba.extend_from_slice(&data[..(row_bytes * h) as usize]);
+        } else {
+            for line in data.chunks(stride as usize) {
+                rgba.extend_from_slice(&line[..row_bytes as usize]);
+            }
+        }
+        drop(data);
+        read_buf.unmap();
+        Ok(Image::new(w, h, rgba))
+    }
+
+    /// What the camera sees `time` seconds into the render: the room with
+    /// the TV in it, showing the picture from `lag` frames ago — the CPU
+    /// port of upstream's `howl_camera` — set as the pipeline's source (its
+    /// `set_source` in the run-up and per export frame).
+    async fn howl_camera(&mut self, time: f64) -> Result<()> {
+        let (fb, chain_h, ring_tex) = {
+            let h = self.howl.as_ref().context("no Screen Loop running")?;
+            let n = h.ring.len();
+            let slot = ((h.frame as i64 - h.lag as i64).rem_euclid(n as i64)) as usize;
+            (h.feedback_size, h.chain_input_size.1, h.ring[slot].clone())
+        };
+        let mut tv = self.read_texture_image(&ring_tex).await?;
+        let scene = self.howl_scene.as_ref().context("Screen Loop scene missing")?;
+        let (settings, length, exposure) = {
+            let h = self.howl.as_ref().expect("running");
+            (h.render.settings.clone(), h.render.length, h.exposure)
+        };
+        let aspect = scene.width as f64 / scene.height.max(1) as f64;
+        // A render repeated in passes replays a one-way move each pass; a
+        // seamless loop repeats by itself. Defined for negative `t` too
+        // (the run-up films the motion that leads into the tunnel).
+        let l = length.max(0.1);
+        let t = if time >= 0.0 && !settings.looped() {
+            time % l
+        } else {
+            time
+        };
+        let pose = settings.pose(t, l);
+        // Defocus, in the TV picture's own pixels: a camera blur of `sigma`
+        // chain-input lines is that over the screen's size in the frame.
+        let sigma_lines = 2.5 * settings.get("focus");
+        let k = fb.1 as f64 / chain_h.max(1) as f64;
+        let sigma = (sigma_lines * k / pose.zoom.min(1.0).max(0.25)).min(24.0);
+        if settings.tv_in_view() && sigma > 0.3 {
+            howl::cpu::blur(&mut tv.rgba, fb.0, fb.1, sigma);
+        }
+        // White balance: red against blue, keeping luminance where it was.
+        let wb = 0.07 * settings.get("color_drift");
+        let (r, b) = (1.0 + wb, 1.0 - wb);
+        let luma = 0.299 * r + 0.587 + 0.114 * b;
+        let hue = settings.get("hue_drift") * std::f64::consts::PI / 180.0;
+        let params = howl::cpu::CameraParams {
+            screen: HowlSettings::screen(&pose, aspect),
+            aspect,
+            zoom: pose.zoom,
+            brightness: settings.get("brightness"),
+            contrast: settings.get("contrast"),
+            balance: [r / luma, 1.0 / luma, b / luma],
+            hue_cos: hue.cos(),
+            hue_sin: hue.sin(),
+            exposure,
+            tv_in_view: settings.tv_in_view(),
+            key: if settings.tv_in_view() { settings.get("key") } else { 0.0 },
+            key_invert: settings.get("key_invert") >= 0.5,
+        };
+        let camera = howl::cpu::camera(scene, &tv, &params);
+        let measured = if settings.get("auto_exposure") > 0.0 {
+            Some((Self::meter_luma(&scene.rgba), Self::meter_luma(&camera.rgba)))
+        } else {
+            None
+        };
+        if let Some(h) = self.howl.as_mut() {
+            h.measured = measured;
+        }
+        // What the whole pipeline now films (upstream's `set_source`).
+        self.source_id = self.source_id.wrapping_add(1);
+        self.source = Some(camera);
+        self.prepared = None;
+        self.compat_cache = None;
+        Ok(())
+    }
+
+    /// One frame has gone round: rotate the loop, and let the auto exposure
+    /// react to what it measured, a frame late (which is what makes it
+    /// hunt). Upstream `howl_advance`.
+    fn howl_advance(&mut self) {
+        let Some(h) = self.howl.as_mut() else { return };
+        if let Some((scene, seen)) = h.measured.take() {
+            let rate = 0.6 * h.render.settings.get("auto_exposure");
+            h.exposure = (h.exposure * (scene.max(0.02) / seen.max(0.02)).powf(rate)).clamp(0.25, 4.0);
+        }
+        h.frame += 1;
+    }
+
+    /// Draw this frame's TV picture (the chain input through the CRT chain,
+    /// or enlarged with hard edges without it) into the ring, then advance —
+    /// the side-tap upstream's `render_export` calls `howl_feed` for,
+    /// inserted after Downscale + Glitch and before the main CRT pass.
+    fn howl_feed(
+        &mut self,
+        enc: &mut wgpu::CommandEncoder,
+        chain_input: &wgpu::Texture,
+        cfg: &RenderConfig,
+    ) -> Result<()> {
+        let (target, size, blit_pipe, blit_bgl, blit_sampler) = {
+            let Some(h) = self.howl.as_ref() else { return Ok(()) };
+            let n = h.ring.len();
+            let slot = (h.frame as i64).rem_euclid(n as i64) as usize;
+            (
+                h.ring[slot].clone(),
+                h.feedback_size,
+                h.blit_pipe.clone(),
+                h.blit_bgl.clone(),
+                h.blit_sampler.clone(),
+            )
+        };
+        let shader = cfg
+            .shader
+            .as_ref()
+            .filter(|s| s.enabled && s.preset.is_some());
+        let mut fed = false;
+        if let Some(scfg) = shader {
+            if let Some(loaded) = self.chain.as_mut() {
+                // Keyframed values reach the loop's picture too — the same
+                // parameter update the main CRT pass does.
+                let mut next = loaded.defaults.clone();
+                if let Some(overrides) = &scfg.params {
+                    for (k, v) in overrides {
+                        if v.is_finite() {
+                            next.insert(k.clone(), *v);
+                        }
+                    }
+                }
+                loaded.chain.parameters().update_parameters(|map| {
+                    for (k, v) in &next {
+                        map.insert(k.as_str().into(), *v);
+                    }
+                });
+                let view = target.create_view(&Default::default());
+                let sz = Size::new(size.0, size.1);
+                loaded
+                    .chain
+                    .frame(
+                        chain_input,
+                        &Viewport {
+                            x: 0.0,
+                            y: 0.0,
+                            mvp: None,
+                            output: WgpuOutputView::new_from_raw(&view, sz, target.format()),
+                            size: sz,
+                        },
+                        enc,
+                        cfg.frame.unwrap_or(0),
+                        None,
+                    )
+                    .map_err(|e| anyhow!("Screen Loop CRT: {e}"))?;
+                fed = true;
+            }
+        }
+        if !fed {
+            let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("screen loop feed"),
+                layout: &blit_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(
+                            &chain_input.create_view(&Default::default()),
+                        ),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Sampler(&blit_sampler),
+                    },
+                ],
+            });
+            let view = target.create_view(&Default::default());
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("screen loop feed"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&blit_pipe);
+            pass.set_bind_group(0, &bind, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        self.howl_advance();
+        Ok(())
+    }
+
+    /// Copy the latest TV picture into every slot of the ring — the run-up's
+    /// switch to the real delay (upstream `howl_fill_history`).
+    fn howl_fill_history(&mut self) {
+        let Some(h) = self.howl.as_ref() else { return };
+        let n = h.ring.len();
+        let latest = (h.frame + n - 1) % n;
+        let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("screen loop fill"),
+        });
+        for (i, slot) in h.ring.iter().enumerate() {
+            if i != latest {
+                enc.copy_texture_to_texture(
+                    h.ring[latest].as_image_copy(),
+                    slot.as_image_copy(),
+                    slot.size(),
+                );
+            }
+        }
+        self.queue.submit([enc.finish()]);
+    }
+
+    /// The run-up before the first frame: `build` trips round the loop at
+    /// one frame each, then `settle` frames at the real delay (upstream
+    /// `howl_run_up`; iteration counts capped for the browser's main
+    /// thread — a desktop draft would run the full plan).
+    async fn howl_run_up(&mut self, cfg: &RenderConfig) -> Result<()> {
+        let (settings, aspect, chain_h) = {
+            let h = self.howl.as_ref().context("no Screen Loop running")?;
+            let scene = self
+                .howl_scene
+                .as_ref()
+                .context("Screen Loop scene missing")?;
+            (
+                h.render.settings.clone(),
+                scene.width as f64 / scene.height.max(1) as f64,
+                h.chain_input_size.1,
+            )
+        };
+        let (plan_build, plan_settle) = settings.run_up_plan(aspect, chain_h);
+        let build = plan_build.min(72);
+        let delay = settings.delay();
+        let settle = plan_settle.min(96 - build);
+        let frames = build + settle;
+        for k in 0..frames {
+            if k == build && build > 0 && delay > 1 {
+                self.howl_fill_history();
+            }
+            if let Some(h) = self.howl.as_mut() {
+                h.lag = if k < build { 1 } else { delay };
+            }
+            // Before the first frame, so the tunnel already carries the
+            // motion that leads into it (upstream films at negative time).
+            self.howl_camera((k as f64 - frames as f64) / 60.0).await?;
+            let mut icfg = cfg.clone();
+            icfg.frame = Some(100_000 + k);
+            let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("screen loop run-up"),
+            });
+            self.encode_pipeline(&mut enc, &icfg, false)?;
+            self.queue.submit([enc.finish()]);
+        }
+        if let Some(h) = self.howl.as_mut() {
+            h.lag = delay;
+        }
+        Ok(())
+    }
+
+    /// One JS call: (re)build the loop when its settings, look, size, or
+    /// scene changed — running the tunnel build — then film the scene at
+    /// `time` and set the camera's picture as the pipeline's source. The
+    /// caller renders immediately after. Returns `{ rebuilt, ms }`.
+    pub async fn howl_frame(&mut self, cfg_json: &str, time: f64) -> Result<serde_json::Value> {
+        let cfg: RenderConfig = serde_json::from_str(cfg_json).context("Screen Loop config")?;
+        // Clone so `cfg` stays whole for howl_run_up's own encode passes.
+        let Some(hc) = cfg.howl.clone().filter(|h| h.enabled) else {
+            if self.howl.is_some() {
+                self.howl_end();
+            }
+            return Ok(serde_json::json!({ "rebuilt": false, "ms": 0 }));
+        };
+        if self.source.is_none() {
+            anyhow::bail!("Screen Loop needs a source image");
+        }
+        if self.howl_scene.is_none() {
+            // The room the camera films: the source as it arrived (the
+            // pipeline's source becomes the camera's picture each frame).
+            self.howl_scene = self.source.clone();
+            self.howl_scene_id = self.source_id;
+        }
+        let values = howl::migrated(&hc.values.unwrap_or_default());
+        let settings = HowlSettings::new(&values);
+        let seconds = hc.seconds.unwrap_or(5.0).clamp(0.5, 60.0);
+        // The chain input's size, mirroring encode_pipeline's own choice.
+        let (src_w, src_h) = {
+            let scene = self.howl_scene.as_ref().expect("scene");
+            (scene.width, scene.height)
+        };
+        let crop = parse_crop(cfg.crop.as_ref());
+        let cropped = match crop {
+            Some(c) => {
+                let (_, _, w, h) = c.rect(src_w, src_h);
+                (w, h)
+            }
+            None => (src_w, src_h),
+        };
+        let version = cfg.version.unwrap_or(4);
+        let digital = parse_digital(cfg.digital.as_ref(), version);
+        let one_field = digital.as_ref().is_some_and(|d| d.fields() == FieldMode::OneField);
+        let spec = parse_downscale(cfg.downscale.as_ref(), cropped, one_field);
+        let chain_input = match spec {
+            Some(s) => (s.width, s.height),
+            None => cropped,
+        };
+        let shader_key = cfg
+            .shader
+            .as_ref()
+            .filter(|s| s.enabled && s.preset.is_some())
+            .map(|s| format!("{:?}|{:?}", s.preset, s.params))
+            .unwrap_or_default();
+        let key = format!(
+            "{settings:?}|{shader_key}|{spec:?}|{chain_input:?}|{seconds}|{}",
+            self.howl_scene_id
+        );
+        let t0 = now_ms();
+        let mut rebuilt = false;
+        if self.howl.is_none() || self.howl_key != key {
+            self.howl_drop(); // the scene stays: it's the room, not a camera frame
+            self.howl_begin(HowlRender { settings, length: seconds }, chain_input)?;
+            self.howl_run_up(&cfg).await?;
+            self.howl_key = key;
+            rebuilt = true;
+        }
+        self.howl_camera(time).await?;
+        Ok(serde_json::json!({ "rebuilt": rebuilt, "ms": (now_ms() - t0).round() }))
     }
 
     pub fn load_shader_pack(&mut self, id: String, bytes: &[u8]) -> Result<Vec<ShaderParamMeta>> {
@@ -1528,6 +2160,12 @@ impl WebEngine {
             let sz = (chain_input.width(), chain_input.height());
             (chain_input, sz, None)
         };
+
+        // Screen Loop side-tap: this frame's TV picture goes round the loop
+        // (upstream `render_export`'s howl_feed, after Downscale + Glitch).
+        if self.howl.is_some() {
+            self.howl_feed(enc, &chain_input_tex, cfg)?;
+        }
 
         // CRT Shader stage (`librashader-runtime-wgpu` WGPU/WGSL — runs on both WebGPU and WebGL2!).
         let want_shader = cfg.shader.as_ref().filter(|s| s.enabled && s.preset.is_some());

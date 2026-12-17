@@ -102,6 +102,25 @@ impl NtScrtSession {
         serde_json::to_string(&stats).map_err(|e| JsValue::from_str(&e.to_string()))
     }
 
+    /// Screen Loop (Howlaround): (re)build the feedback loop when its
+    /// settings, look, size, or scene changed — running the tunnel build —
+    /// then film the scene at `time` (seconds) and set the camera's picture
+    /// as the pipeline's source. Call right before `render` each frame.
+    /// Returns `{ rebuilt, ms }`.
+    pub async fn howl_frame(&mut self, config_json: String, time: f64) -> Result<String, JsValue> {
+        let report = self
+            .engine
+            .howl_frame(&config_json, time)
+            .await
+            .map_err(|e| JsValue::from_str(&format!("{e:#}")))?;
+        serde_json::to_string(&report).map_err(|e| JsValue::from_str(&e.to_string()))
+    }
+
+    /// Stop the Screen Loop and restore the filmed scene as the source.
+    pub fn howl_end(&mut self) {
+        self.engine.howl_end();
+    }
+
     /// Execute the full pipeline and return `{ width, height, rgba: Uint8Array }`
     /// for lossless PNG encoding in the browser.
     pub async fn export_rgba(&mut self, config_json: String, max_width: u32) -> Result<JsValue, JsValue> {
