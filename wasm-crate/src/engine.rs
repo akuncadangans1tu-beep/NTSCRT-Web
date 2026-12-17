@@ -1595,7 +1595,11 @@ impl WebEngine {
 
         // Fast zero-readback path in WebGL2 compat mode when CRT shader is off.
         if let PipelineOut::CpuReady { cpu, .. } = out_val {
-            let img = match max_width.filter(|&w| w > 0 && w < cpu.width) {
+            // Scale to the chosen width exactly (up or down), preserving aspect. A
+            // small render (e.g. a 144p source with Downscale off) used to stay at
+            // its native size because the cap only ever shrank; users picking
+            // "640" expected a 640-wide file.
+            let img = match max_width.filter(|&w| w > 0 && w != cpu.width) {
                 Some(cap) => {
                     let nh = ((cpu.height as f64 * cap as f64 / cpu.width as f64).round() as u32).max(1);
                     cpu_compute::downscale_area(&cpu, cap, nh)
@@ -1607,7 +1611,10 @@ impl WebEngine {
 
         let PipelineOut::Gpu(rendered) = out_val else { unreachable!() };
         let (rw, rh) = (rendered.width(), rendered.height());
-        let (final_tex, cpu_scale_to) = if let Some(cap) = max_width.filter(|&w| w > 0 && w < rw) {
+        // Same exact-width rule as the CpuReady path: hit the chosen width even
+        // when the render is smaller than it (both resamplers are generic
+        // box-overlap and handle upscaling).
+        let (final_tex, cpu_scale_to) = if let Some(cap) = max_width.filter(|&w| w > 0 && w != rw) {
             let nh = ((rh as f64 * cap as f64 / rw as f64).round() as u32).max(1);
             if let Some(ref gc) = self.gpu_compute {
                 let out = make_texture(

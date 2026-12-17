@@ -507,6 +507,9 @@ export async function exportVideoOffline({
       vf.close();
 
       while (encoder.encodeQueueSize > 6) {
+        // A dead encoder never drains its queue — bail instead of spinning the
+        // main thread forever (page-wide freeze).
+        if (videoEncodeErr) throw videoEncodeErr;
         await new Promise((r) => setTimeout(r, 8));
         if (signal?.aborted) throw new DOMException("Export cancelled", "AbortError");
       }

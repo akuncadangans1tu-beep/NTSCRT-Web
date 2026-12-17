@@ -23,12 +23,12 @@
         <button id="btn-pattern" class="btn btn-ghost" type="button" title="Cycle built-in SMPTE / color ramp calibration patterns">Test Pattern</button>
         <button id="btn-compare" class="btn btn-ghost" type="button" aria-pressed="false" title="Toggle interactive Original / Processed split">Compare</button>
         <div class="export-group">
-          <select id="export-scale" class="select-compact" aria-label="Export max width">
+          <select id="export-scale" class="select-compact" aria-label="Export width" title="Output width in pixels — smaller renders are scaled up to this width">
             <option value="0">Native Render</option>
-            <option value="1920" selected>Max 1920px</option>
-            <option value="1280">Max 1280px</option>
-            <option value="960">Max 960px</option>
-            <option value="640">Max 640px</option>
+            <option value="1920" selected>1920 px</option>
+            <option value="1280">1280 px</option>
+            <option value="960">960 px</option>
+            <option value="640">640 px</option>
           </select>
           <button id="btn-export-video" class="btn btn-accent" type="button" hidden>Export Video</button>
           <button id="btn-export" class="btn btn-accent" type="button">Export PNG</button>
@@ -42,6 +42,7 @@
         <div class="banner banner-error" id="error-banner" hidden>
           <strong id="error-title">Error</strong>
           <span id="error-message"></span>
+          <button id="error-copy" class="btn-tiny" type="button" hidden title="Copy the full error text to the clipboard">Copy</button>
         </div>
 
         <div class="banner banner-info" id="notice-banner" hidden>
@@ -171,13 +172,13 @@
           </select>
         </label>
         <label class="vexp-field">
-          <span>Output Max Width</span>
-          <select id="vexp-scale" class="select-compact">
+          <span>Output Width</span>
+          <select id="vexp-scale" class="select-compact" title="Output width in pixels — smaller renders are scaled up to this width">
             <option value="0">Native Render</option>
-            <option value="1280">Max 1280px</option>
-            <option value="960" selected>Max 960px</option>
-            <option value="640">Max 640px</option>
-            <option value="480">Max 480px (fast CPU)</option>
+            <option value="1280">1280 px</option>
+            <option value="960" selected>960 px</option>
+            <option value="640">640 px</option>
+            <option value="480">480 px (fast CPU)</option>
           </select>
         </label>
         <label class="vexp-field">
