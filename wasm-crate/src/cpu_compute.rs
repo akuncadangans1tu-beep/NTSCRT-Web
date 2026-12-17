@@ -136,7 +136,7 @@ pub struct CpuScratch {
     cu_sincos: Vec<(f32, f32)>,
     cu_sincos_key: (usize, u32),
     fm_taps: Vec<[f32; 2]>,
-    bank_cache: [Option<(u64, Vec<f32>)>; 2],
+    bank_cache: [Option<(u32, Vec<f32>)>; 2],
     pic_a: Vec<[f32; 3]>,
     pic_b: Vec<[f32; 3]>,
 

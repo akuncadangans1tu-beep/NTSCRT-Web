@@ -161,11 +161,20 @@ struct PreparedTextures {
     same_as_source: bool,
 }
 
-#[derive(Default)]
 struct TexSlot {
     tex: Option<wgpu::Texture>,
     size: (u32, u32),
     usage: wgpu::TextureUsages,
+}
+
+impl Default for TexSlot {
+    fn default() -> Self {
+        Self {
+            tex: None,
+            size: (0, 0),
+            usage: wgpu::TextureUsages::empty(),
+        }
+    }
 }
 
 impl TexSlot {
