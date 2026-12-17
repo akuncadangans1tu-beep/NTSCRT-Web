@@ -1,0 +1,638 @@
+// Stage 2 video pipeline helper:
+// - Native HTML5 <video> decode (MP4/H.264, WebM/VP8/VP9, MOV, etc.)
+// - Deterministic seek & offscreen RGBA frame extraction into NtScrtSession
+// - Offline frame-by-frame WebCodecs export via vendored MIT `webm-muxer` / `mp4-muxer`
+//   with frame-accurate original audio muxing (Opus / AAC) and real-time MediaRecorder fallback.
+
+import {
+  ArrayBufferTarget as WebmArrayBufferTarget,
+  Muxer as WebmMuxer,
+} from "./vendor/webm-muxer.mjs";
+import {
+  ArrayBufferTarget as Mp4ArrayBufferTarget,
+  Muxer as Mp4Muxer,
+} from "./vendor/mp4-muxer.mjs";
+
+export function formatTime(seconds) {
+  const s = Math.max(0, Number.isFinite(seconds) ? seconds : 0);
+  const mins = Math.floor(s / 60);
+  const rem = s - mins * 60;
+  const secs = Math.floor(rem);
+  const cs = Math.floor((rem - secs) * 100);
+  return `${mins}:${String(secs).padStart(2, "0")}.${String(cs).padStart(2, "0")}`;
+}
+
+export function isVideoFile(file) {
+  if (!file) return false;
+  if (file.type && file.type.startsWith("video/")) return true;
+  return /\.(mp4|m4v|webm|mov|mkv|ogv|ogg|avi)$/i.test(file.name || "");
+}
+
+export function createFrameGrabber() {
+  const canvas = document.createElement("canvas");
+  const ctx = canvas.getContext("2d", { willReadFrequently: true });
+  return {
+    grab(video, maxEdge = 1280) {
+      const vw = video.videoWidth || 0;
+      const vh = video.videoHeight || 0;
+      if (vw === 0 || vh === 0) return null;
+      let w = vw;
+      let h = vh;
+      if (Math.max(w, h) > maxEdge) {
+        const s = maxEdge / Math.max(w, h);
+        w = Math.max(2, Math.round((w * s) / 2) * 2);
+        h = Math.max(2, Math.round((h * s) / 2) * 2);
+      } else {
+        w = Math.max(2, w & ~1 || w);
+        h = Math.max(2, h & ~1 || h);
+      }
+      if (canvas.width !== w || canvas.height !== h) {
+        canvas.width = w;
+        canvas.height = h;
+      }
+      ctx.drawImage(video, 0, 0, w, h);
+      const img = ctx.getImageData(0, 0, w, h);
+      return {
+        width: w,
+        height: h,
+        rgba: new Uint8Array(img.data.buffer, img.data.byteOffset, img.data.byteLength),
+      };
+    },
+  };
+}
+
+/**
+ * Load a local video File into a hidden muted/unmuted <video> element and wait
+ * until metadata + first frame pixels are ready to draw.
+ */
+export async function loadVideoElement(file) {
+  const url = URL.createObjectURL(file);
+  const video = document.createElement("video");
+  video.src = url;
+  video.preload = "auto";
+  video.playsInline = true;
+  video.muted = false;
+
+  await new Promise((resolve, reject) => {
+    let done = false;
+    const finish = (err) => {
+      if (done) return;
+      done = true;
+      video.removeEventListener("loadeddata", onOk);
+      video.removeEventListener("error", onErr);
+      clearTimeout(timer);
+      if (err) {
+        URL.revokeObjectURL(url);
+        reject(err);
+      } else {
+        resolve();
+      }
+    };
+    const onOk = () => finish(null);
+    const onErr = () =>
+      finish(new Error(`Browser could not decode "${file.name}". Try H.264 MP4 or VP8/VP9 WebM.`));
+    const timer = setTimeout(() => {
+      if (video.readyState >= 2) finish(null);
+      else finish(new Error(`Timed out loading "${file.name}".`));
+    }, 15000);
+    video.addEventListener("loadeddata", onOk);
+    video.addEventListener("error", onErr);
+    video.load();
+  });
+
+  if (video.videoWidth === 0 || video.videoHeight === 0) {
+    URL.revokeObjectURL(url);
+    throw new Error(`"${file.name}" has no decodable video track.`);
+  }
+
+  return {
+    video,
+    url,
+    file,
+    name: file.name,
+    width: video.videoWidth,
+    height: video.videoHeight,
+    duration: Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 0,
+  };
+}
+
+export async function seekVideo(video, targetTime, timeoutMs = 4000) {
+  const dur = Number.isFinite(video.duration) ? video.duration : targetTime;
+  const clamped = Math.max(0, Math.min(dur > 0 ? Math.max(0, dur - 0.001) : 0, targetTime));
+  if (Math.abs(video.currentTime - clamped) < 0.0008 && video.readyState >= 2) {
+    return;
+  }
+  await new Promise((resolve) => {
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      video.removeEventListener("seeked", finish);
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(finish, timeoutMs);
+    video.addEventListener("seeked", finish, { once: true });
+    video.currentTime = clamped;
+  });
+}
+
+function pickVideoBitrate(width, height, fps) {
+  return Math.round(Math.max(800_000, Math.min(16_000_000, width * height * fps * 0.16)));
+}
+
+export async function probeVideoExportSupport(width = 640, height = 480, fps = 30) {
+  const ew = Math.max(2, width & ~1);
+  const eh = Math.max(2, height & ~1);
+  const bitrate = pickVideoBitrate(ew, eh, fps);
+  const result = {
+    hasWebCodecs: typeof window.VideoEncoder === "function" && typeof window.VideoFrame === "function",
+    webmCodec: null,
+    webmMuxerCodec: null,
+    mp4Codec: null,
+    webmAudio: false,
+    mp4Audio: false,
+  };
+  if (!result.hasWebCodecs) return result;
+
+  for (const [codec, muxCodec] of [
+    ["vp09.00.10.08", "V_VP9"],
+    ["vp8", "V_VP8"],
+  ]) {
+    try {
+      const s = await VideoEncoder.isConfigSupported({
+        codec,
+        width: ew,
+        height: eh,
+        bitrate,
+        framerate: fps,
+      });
+      if (s.supported) {
+        result.webmCodec = codec;
+        result.webmMuxerCodec = muxCodec;
+        break;
+      }
+    } catch {
+      // ignore unsupported codec string
+    }
+  }
+
+  for (const codec of ["avc1.4d002a", "avc1.42001f", "avc1.42E01E"]) {
+    try {
+      const s = await VideoEncoder.isConfigSupported({
+        codec,
+        width: ew,
+        height: eh,
+        bitrate,
+        framerate: fps,
+      });
+      if (s.supported) {
+        result.mp4Codec = codec;
+        break;
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  if (typeof window.AudioEncoder === "function" && typeof window.AudioData === "function") {
+    try {
+      const opus = await AudioEncoder.isConfigSupported({
+        codec: "opus",
+        sampleRate: 48000,
+        numberOfChannels: 2,
+        bitrate: 128_000,
+      });
+      result.webmAudio = Boolean(opus.supported);
+    } catch {
+      result.webmAudio = false;
+    }
+    try {
+      const aac = await AudioEncoder.isConfigSupported({
+        codec: "mp4a.40.2",
+        sampleRate: 48000,
+        numberOfChannels: 2,
+        bitrate: 128_000,
+      });
+      result.mp4Audio = Boolean(aac.supported);
+    } catch {
+      result.mp4Audio = false;
+    }
+  }
+
+  return result;
+}
+
+async function decodeAndSliceAudio(file, inTime, outTime, targetRate = 48000) {
+  const AudioCtx = window.AudioContext || window.webkitAudioContext;
+  if (!AudioCtx) return null;
+  const ctx = new AudioCtx();
+  try {
+    const arr = await file.arrayBuffer();
+    const decoded = await ctx.decodeAudioData(arr);
+    const clipStart = Math.max(0, Math.min(decoded.duration, inTime));
+    const clipEnd = Math.max(clipStart, Math.min(decoded.duration, outTime));
+    const clipDur = clipEnd - clipStart;
+    if (clipDur <= 0.02 || decoded.numberOfChannels === 0) return null;
+
+    const channels = Math.min(2, decoded.numberOfChannels);
+    const outFrames = Math.max(1, Math.ceil(clipDur * targetRate));
+    if (decoded.sampleRate === targetRate && channels === decoded.numberOfChannels) {
+      const startSample = Math.floor(clipStart * decoded.sampleRate);
+      const endSample = Math.min(decoded.length, startSample + outFrames);
+      const len = Math.max(0, endSample - startSample);
+      if (len === 0) return null;
+      const planes = [];
+      for (let ch = 0; ch < channels; ch++) {
+        planes.push(decoded.getChannelData(ch).slice(startSample, endSample));
+      }
+      return { sampleRate: targetRate, numberOfChannels: channels, length: len, planes };
+    }
+
+    const offline = new OfflineAudioContext(channels, outFrames, targetRate);
+    const src = offline.createBufferSource();
+    src.buffer = decoded;
+    src.connect(offline.destination);
+    src.start(0, clipStart, clipDur);
+    const rendered = await offline.startRendering();
+    const planes = [];
+    for (let ch = 0; ch < channels; ch++) {
+      planes.push(rendered.getChannelData(ch).slice());
+    }
+    return { sampleRate: targetRate, numberOfChannels: channels, length: rendered.length, planes };
+  } catch {
+    return null;
+  } finally {
+    await ctx.close().catch(() => {});
+  }
+}
+
+async function encodeAudioIntoMuxer(audioClip, codec, muxer, signal) {
+  const { sampleRate, numberOfChannels, length, planes } = audioClip;
+  let encodeError = null;
+  const encoder = new AudioEncoder({
+    output: (chunk, meta) => muxer.addAudioChunk(chunk, meta),
+    error: (err) => { encodeError = err; },
+  });
+  encoder.configure({
+    codec,
+    sampleRate,
+    numberOfChannels,
+    bitrate: 128_000,
+  });
+
+  const block = 1024;
+  for (let offset = 0; offset < length; offset += block) {
+    if (signal?.aborted) {
+      encoder.close();
+      throw new DOMException("Export cancelled", "AbortError");
+    }
+    if (encodeError) throw encodeError;
+    const frames = Math.min(block, length - offset);
+    const planar = new Float32Array(frames * numberOfChannels);
+    for (let ch = 0; ch < numberOfChannels; ch++) {
+      planar.set(planes[ch].subarray(offset, offset + frames), ch * frames);
+    }
+    const data = new AudioData({
+      format: "f32-planar",
+      sampleRate,
+      numberOfFrames: frames,
+      numberOfChannels,
+      timestamp: Math.round((offset / sampleRate) * 1_000_000),
+      data: planar,
+    });
+    encoder.encode(data);
+    data.close();
+    if (encoder.encodeQueueSize > 16) {
+      await new Promise((r) => setTimeout(r, 0));
+    }
+  }
+  await encoder.flush();
+  encoder.close();
+  if (encodeError) throw encodeError;
+}
+
+/**
+ * Deterministic offline frame-by-frame export through the real NtScrtSession.
+ * Every single frame is seeked, extracted, processed through NTSCRT, and encoded
+ * at exact constant FPS — zero dropped frames even on CPU compatibility mode.
+ */
+export async function exportVideoOffline({
+  videoMeta,
+  format,
+  fps,
+  inTime,
+  outTime,
+  maxWidth,
+  previewMaxEdge,
+  keepAudio,
+  renderConfigBase,
+  session,
+  onProgress,
+  signal,
+}) {
+  const duration = Math.max(0.05, outTime - inTime);
+  const totalFrames = Math.max(1, Math.round(duration * fps));
+  const grabber = createFrameGrabber();
+  const prevTime = videoMeta.video.currentTime;
+  const prevMuted = videoMeta.video.muted;
+  videoMeta.video.pause();
+  videoMeta.video.muted = true;
+
+  const paintCanvas = document.createElement("canvas");
+  const paintCtx = paintCanvas.getContext("2d");
+
+  let encoder = null;
+  let muxer = null;
+  let target = null;
+  let audioIncluded = false;
+  let audioNote = null;
+  let videoEncodeErr = null;
+  let encodedWidth = 0;
+  let encodedHeight = 0;
+  let chosenCodec = "";
+
+  const startMs = performance.now();
+
+  try {
+    // Decode audio up front (only if requested & supported).
+    let audioClip = null;
+    if (keepAudio && typeof window.AudioEncoder === "function" && typeof window.AudioData === "function") {
+      onProgress?.({ phase: "audio", frame: 0, totalFrames, pct: 0, etaSec: null });
+      audioClip = await decodeAndSliceAudio(videoMeta.file, inTime, outTime, 48000);
+      if (!audioClip) audioNote = "No decodable audio track found (exported video only).";
+    }
+
+    const frameDurUs = Math.round(1_000_000 / fps);
+    const keyframeEvery = Math.max(1, Math.round(fps * 2));
+
+    for (let i = 0; i < totalFrames; i++) {
+      if (signal?.aborted) throw new DOMException("Export cancelled", "AbortError");
+      if (videoEncodeErr) throw videoEncodeErr;
+
+      const t = inTime + i / fps;
+      await seekVideo(videoMeta.video, t);
+      const srcFrame = grabber.grab(videoMeta.video, previewMaxEdge);
+      if (!srcFrame) throw new Error(`Failed reading frame ${i + 1} from video.`);
+
+      session.set_source_rgba(srcFrame.width, srcFrame.height, srcFrame.rgba);
+      const frameCfg = {
+        ...renderConfigBase,
+        frame: Math.round(t * fps),
+        compare_split: -1,
+        glitch: {
+          ...renderConfigBase.glitch,
+          time: t,
+        },
+      };
+      const out = await session.export_rgba(JSON.stringify(frameCfg), maxWidth);
+
+      // Lazily configure muxer + encoder from the real first processed frame size (even dims required).
+      if (!encoder) {
+        encodedWidth = Math.max(2, out.width & ~1);
+        encodedHeight = Math.max(2, out.height & ~1);
+        paintCanvas.width = encodedWidth;
+        paintCanvas.height = encodedHeight;
+
+        const support = await probeVideoExportSupport(encodedWidth, encodedHeight, fps);
+        if (!support.hasWebCodecs) {
+          throw new Error("WebCodecs VideoEncoder is not available in this browser.");
+        }
+
+        const wantMp4 = format === "mp4" && Boolean(support.mp4Codec);
+        const bitrate = pickVideoBitrate(encodedWidth, encodedHeight, fps);
+        let audioCodecEnc = null;
+        let audioMuxTrack = undefined;
+
+        if (audioClip) {
+          const candidateAudioCodec = wantMp4 ? "mp4a.40.2" : "opus";
+          let audioOk = false;
+          try {
+            const sup = await AudioEncoder.isConfigSupported({
+              codec: candidateAudioCodec,
+              sampleRate: audioClip.sampleRate,
+              numberOfChannels: audioClip.numberOfChannels,
+              bitrate: 128_000,
+            });
+            audioOk = Boolean(sup.supported);
+          } catch {
+            audioOk = false;
+          }
+          if (audioOk) {
+            audioCodecEnc = candidateAudioCodec;
+            audioMuxTrack = wantMp4
+              ? {
+                  codec: "aac",
+                  numberOfChannels: audioClip.numberOfChannels,
+                  sampleRate: audioClip.sampleRate,
+                }
+              : {
+                  codec: "A_OPUS",
+                  numberOfChannels: audioClip.numberOfChannels,
+                  sampleRate: audioClip.sampleRate,
+                };
+          } else {
+            audioNote = wantMp4
+              ? "AAC audio encoder unavailable for this channel layout (exported video only)."
+              : "Opus audio encoder unavailable for this channel layout (exported video only).";
+          }
+        }
+
+        if (wantMp4) {
+          chosenCodec = support.mp4Codec;
+          target = new Mp4ArrayBufferTarget();
+          muxer = new Mp4Muxer({
+            target,
+            video: {
+              codec: "avc",
+              width: encodedWidth,
+              height: encodedHeight,
+              frameRate: fps,
+            },
+            audio: audioMuxTrack,
+            fastStart: "in-memory",
+            firstTimestampBehavior: "offset",
+          });
+        } else {
+          if (!support.webmCodec) {
+            throw new Error("Neither VP9, VP8, nor H.264 VideoEncoder is supported in this browser.");
+          }
+          chosenCodec = support.webmCodec;
+          target = new WebmArrayBufferTarget();
+          muxer = new WebmMuxer({
+            target,
+            video: {
+              codec: support.webmMuxerCodec,
+              width: encodedWidth,
+              height: encodedHeight,
+              frameRate: fps,
+            },
+            audio: audioMuxTrack,
+          });
+        }
+
+        encoder = new VideoEncoder({
+          output: (chunk, meta) => muxer.addVideoChunk(chunk, meta),
+          error: (err) => { videoEncodeErr = err; },
+        });
+        encoder.configure({
+          codec: chosenCodec,
+          width: encodedWidth,
+          height: encodedHeight,
+          bitrate,
+          framerate: fps,
+          latencyMode: "quality",
+        });
+
+        audioIncluded = Boolean(audioCodecEnc);
+        encoder._ntscrtAudioCodec = audioCodecEnc;
+        encoder._ntscrtFormat = wantMp4 ? "mp4" : "webm";
+      }
+
+      const rgbaClamped = new Uint8ClampedArray(out.rgba.buffer, out.rgba.byteOffset, out.rgba.byteLength);
+      paintCtx.putImageData(new ImageData(rgbaClamped, out.width, out.height), 0, 0);
+
+      const vf = new VideoFrame(paintCanvas, {
+        timestamp: i * frameDurUs,
+        duration: frameDurUs,
+      });
+      encoder.encode(vf, { keyFrame: i % keyframeEvery === 0 });
+      vf.close();
+
+      while (encoder.encodeQueueSize > 6) {
+        await new Promise((r) => setTimeout(r, 8));
+        if (signal?.aborted) throw new DOMException("Export cancelled", "AbortError");
+      }
+
+      const elapsed = (performance.now() - startMs) / 1000;
+      const done = i + 1;
+      const rate = elapsed / done;
+      const etaSec = done < totalFrames ? rate * (totalFrames - done) : 0;
+      onProgress?.({
+        phase: "video",
+        frame: done,
+        totalFrames,
+        pct: Math.round((done / totalFrames) * 100),
+        etaSec,
+      });
+
+      // Yield a tick so progress bar updates and Cancel responds immediately.
+      await new Promise((r) => setTimeout(r, 0));
+    }
+
+    if (videoEncodeErr) throw videoEncodeErr;
+    onProgress?.({ phase: "muxing", frame: totalFrames, totalFrames, pct: 100, etaSec: 0 });
+    await encoder.flush();
+
+    if (audioIncluded && audioClip && encoder._ntscrtAudioCodec) {
+      await encodeAudioIntoMuxer(audioClip, encoder._ntscrtAudioCodec, muxer, signal);
+    }
+
+    const outFmt = encoder._ntscrtFormat || "webm";
+    encoder.close();
+    encoder = null;
+
+    muxer.finalize();
+    const mime = outFmt === "mp4" ? "video/mp4" : "video/webm";
+    const blob = new Blob([target.buffer], { type: mime });
+    return {
+      blob,
+      ext: outFmt,
+      width: encodedWidth,
+      height: encodedHeight,
+      frames: totalFrames,
+      fps,
+      codec: chosenCodec,
+      audioIncluded,
+      audioNote,
+    };
+  } finally {
+    if (encoder) {
+      try {
+        encoder.close();
+      } catch {
+        // ignore
+      }
+    }
+    videoMeta.video.muted = prevMuted;
+    await seekVideo(videoMeta.video, prevTime);
+  }
+}
+
+/**
+ * Fallback for browsers without WebCodecs (records the live preview canvas in real time).
+ */
+export async function exportVideoMediaRecorder({
+  videoMeta,
+  canvas,
+  fps,
+  inTime,
+  outTime,
+  renderAtTime,
+  onProgress,
+  signal,
+}) {
+  if (typeof MediaRecorder === "undefined" || typeof canvas.captureStream !== "function") {
+    throw new Error("This browser supports neither WebCodecs nor MediaRecorder video export.");
+  }
+  const mime = [
+    "video/webm;codecs=vp9",
+    "video/webm;codecs=vp8",
+    "video/webm",
+    "video/mp4",
+  ].find((m) => MediaRecorder.isTypeSupported?.(m)) || "";
+
+  const stream = canvas.captureStream(fps);
+  const rec = new MediaRecorder(stream, mime ? { mimeType: mime } : undefined);
+  const chunks = [];
+  rec.ondataavailable = (ev) => {
+    if (ev.data && ev.data.size > 0) chunks.push(ev.data);
+  };
+  const stopped = new Promise((resolve) => { rec.onstop = resolve; });
+
+  const prevTime = videoMeta.video.currentTime;
+  videoMeta.video.pause();
+  await seekVideo(videoMeta.video, inTime);
+  await renderAtTime(inTime);
+
+  const duration = Math.max(0.1, outTime - inTime);
+  const start = performance.now();
+  rec.start(250);
+  try {
+    while (true) {
+      if (signal?.aborted) throw new DOMException("Export cancelled", "AbortError");
+      const elapsed = (performance.now() - start) / 1000;
+      const t = inTime + elapsed;
+      if (t >= outTime) break;
+      await seekVideo(videoMeta.video, t);
+      await renderAtTime(t);
+      onProgress?.({
+        phase: "video",
+        frame: Math.round(elapsed * fps),
+        totalFrames: Math.round(duration * fps),
+        pct: Math.min(99, Math.round((elapsed / duration) * 100)),
+        etaSec: Math.max(0, duration - elapsed),
+      });
+      await new Promise((r) => setTimeout(r, 10));
+    }
+  } finally {
+    if (rec.state !== "inactive") rec.stop();
+    await stopped;
+    stream.getTracks().forEach((tr) => tr.stop());
+    await seekVideo(videoMeta.video, prevTime);
+  }
+
+  const outMime = rec.mimeType || mime || "video/webm";
+  const ext = outMime.includes("mp4") ? "mp4" : "webm";
+  return {
+    blob: new Blob(chunks, { type: outMime }),
+    ext,
+    width: canvas.width,
+    height: canvas.height,
+    frames: Math.round(duration * fps),
+    fps,
+    codec: outMime,
+    audioIncluded: false,
+    audioNote: "Exported with MediaRecorder fallback (no WebCodecs, video only).",
+  };
+}

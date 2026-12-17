@@ -3,6 +3,16 @@
 
 import { generatePattern } from "./sample.js";
 import {
+  createFrameGrabber,
+  exportVideoMediaRecorder,
+  exportVideoOffline,
+  formatTime,
+  isVideoFile,
+  loadVideoElement,
+  probeVideoExportSupport,
+  seekVideo,
+} from "./video.js";
+import {
   el,
   makeSelectControl,
   makeSliderControl,
@@ -40,6 +50,21 @@ const state = {
   stepLog: [],
   config: null,
   adapterInfo: null,
+
+  // Stage 2 video state
+  video: null, // { video, url, file, name, width, height, duration }
+  videoGrabber: createFrameGrabber(),
+  videoFps: 30,
+  videoLoop: true,
+  videoMuted: false,
+  videoTrimIn: 0,
+  videoTrimOut: 0,
+  videoPlaying: false,
+  videoLoopHandle: null,
+  videoUseRvfc: false,
+  videoFrameBusy: false,
+  videoLastRenderedTime: -1,
+  videoAbort: null,
 };
 
 // Capture Rust panic / WebGL2 / unhandled errors into `lastConsolePanic` so the
@@ -221,8 +246,9 @@ function buildRenderPayload() {
   };
 }
 
-function renderNow() {
-  if (!state.session || !state.config || state.sessionPoisoned || state.exporting) return;
+function renderNow(opts = {}) {
+  const allowDuringExport = Boolean(opts.allowDuringExport);
+  if (!state.session || !state.config || state.sessionPoisoned || (state.exporting && !allowDuringExport)) return;
   // Wait briefly if the requested CRT shader pack is still downloading/compiling.
   if (state.config.shader.enabled && state.config.shader.preset) {
     let loadedId = null;
@@ -1251,7 +1277,427 @@ function renderInspector() {
   }
 }
 
+function previewMaxEdgeForMode() {
+  // Keep CPU compatibility mode snappy on older laptops (e.g. Intel HD 3000).
+  return state.adapterInfo?.mode === "webgl2-compat" ? 960 : 1280;
+}
+
+function stopVideoLoop() {
+  state.videoPlaying = false;
+  if (state.video && state.videoLoopHandle != null) {
+    if (state.videoUseRvfc && typeof state.video.video.cancelVideoFrameCallback === "function") {
+      state.video.video.cancelVideoFrameCallback(state.videoLoopHandle);
+    } else {
+      cancelAnimationFrame(state.videoLoopHandle);
+    }
+  }
+  state.videoLoopHandle = null;
+  if (state.video) {
+    state.video.video.pause();
+  }
+  updateVideoTransportUI();
+}
+
+function clearVideoMode() {
+  stopVideoLoop();
+  if (state.video) {
+    URL.revokeObjectURL(state.video.url);
+    state.video.video.removeAttribute("src");
+    state.video.video.load();
+    state.video = null;
+  }
+  state.videoLastRenderedTime = -1;
+  $("video-transport").hidden = true;
+  $("btn-export-video").hidden = true;
+  $("btn-export").textContent = "Export PNG";
+  if (state.config) {
+    state.config.glitch.time = 0.0;
+  }
+}
+
+function updateTrimBarUI() {
+  if (!state.video) return;
+  const dur = Math.max(0.001, state.video.duration);
+  const lo = Math.max(0, Math.min(dur, state.videoTrimIn));
+  const hi = Math.max(lo, Math.min(dur, state.videoTrimOut || dur));
+  const leftPct = (lo / dur) * 100;
+  const widthPct = Math.max(0.5, ((hi - lo) / dur) * 100);
+  const rangeEl = $("vid-trim-range");
+  rangeEl.style.left = `${leftPct}%`;
+  rangeEl.style.width = `${widthPct}%`;
+  const isTrimmed = lo > 0.02 || hi < dur - 0.02;
+  $("vid-clear-trim").hidden = !isTrimmed;
+}
+
+function updateVideoTransportUI() {
+  const bar = $("video-transport");
+  if (!state.video) {
+    bar.hidden = true;
+    return;
+  }
+  bar.hidden = false;
+  const v = state.video;
+  const cur = Math.max(0, v.video.currentTime || 0);
+  const dur = v.duration || 0;
+  const seek = $("vid-seek");
+  seek.max = String(Math.max(0.01, dur));
+  if (document.activeElement !== seek) {
+    seek.value = String(Math.min(dur || 0, cur));
+  }
+  $("vid-time").textContent = `${formatTime(cur)} / ${formatTime(dur)}`;
+  $("vid-name").textContent = `${v.name} · ${v.width}×${v.height}`;
+  const playBtn = $("vid-play");
+  playBtn.textContent = state.videoPlaying ? "❚❚ Pause" : "▶ Play";
+  playBtn.classList.toggle("playing", state.videoPlaying);
+
+  const loopBtn = $("vid-loop");
+  loopBtn.classList.toggle("active", state.videoLoop);
+  loopBtn.setAttribute("aria-pressed", String(state.videoLoop));
+
+  const muteBtn = $("vid-mute");
+  muteBtn.textContent = state.videoMuted ? "Muted" : "Audio";
+  muteBtn.classList.toggle("active", !state.videoMuted);
+  muteBtn.setAttribute("aria-pressed", String(!state.videoMuted));
+
+  updateTrimBarUI();
+}
+
+function pushCurrentVideoFrame(renderImmediately = false) {
+  if (!state.video || !state.session || state.sessionPoisoned || state.exporting) return false;
+  const v = state.video.video;
+  if (v.readyState < 2) return false;
+  const grabbed = state.videoGrabber.grab(v, previewMaxEdgeForMode());
+  if (!grabbed) return false;
+
+  const t = Math.max(0, v.currentTime || 0);
+  const frameIdx = Math.round(t * state.videoFps);
+  state.sourceSize = { width: grabbed.width, height: grabbed.height };
+  state.config.frame = frameIdx;
+  state.config.glitch.time = t;
+  $("frame-input").value = String(frameIdx);
+
+  try {
+    state.currentStep = `set_source_rgba(video:${grabbed.width}x${grabbed.height}@f${frameIdx})`;
+    state.session.set_source_rgba(grabbed.width, grabbed.height, grabbed.rgba);
+    state.videoLastRenderedTime = t;
+    if (renderImmediately) {
+      renderNow();
+    } else {
+      scheduleRender();
+    }
+    return true;
+  } catch (err) {
+    if (isWasmPoisonError(err)) {
+      recordSessionFailure(state.currentStep, err);
+      stopVideoLoop();
+      showError("WASM Session Locked", formatPoisonBanner(String(err)));
+    } else {
+      showError("Video Frame Error", String(err));
+    }
+    return false;
+  }
+}
+
+function scheduleVideoTick() {
+  if (!state.videoPlaying || !state.video) return;
+  const vid = state.video.video;
+  const step = () => {
+    if (!state.videoPlaying || !state.video) return;
+    const endLimit = state.videoTrimOut > 0 ? state.videoTrimOut : state.video.duration;
+    if (endLimit > 0 && vid.currentTime >= endLimit - 0.015) {
+      if (state.videoLoop) {
+        vid.currentTime = state.videoTrimIn || 0;
+      } else {
+        stopVideoLoop();
+        return;
+      }
+    }
+    updateVideoTransportUI();
+    if (!state.videoFrameBusy && Math.abs(vid.currentTime - state.videoLastRenderedTime) > 0.008) {
+      state.videoFrameBusy = true;
+      pushCurrentVideoFrame(true);
+      state.videoFrameBusy = false;
+    }
+    scheduleVideoTick();
+  };
+
+  if (typeof vid.requestVideoFrameCallback === "function") {
+    state.videoUseRvfc = true;
+    state.videoLoopHandle = vid.requestVideoFrameCallback(step);
+  } else {
+    state.videoUseRvfc = false;
+    state.videoLoopHandle = requestAnimationFrame(step);
+  }
+}
+
+async function toggleVideoPlay() {
+  if (!state.video || state.exporting) return;
+  if (state.videoPlaying) {
+    stopVideoLoop();
+    return;
+  }
+  const vid = state.video.video;
+  vid.muted = state.videoMuted;
+  const endLimit = state.videoTrimOut > 0 ? state.videoTrimOut : state.video.duration;
+  if (endLimit > 0 && vid.currentTime >= endLimit - 0.04) {
+    await seekVideo(vid, state.videoTrimIn || 0);
+  }
+  state.videoPlaying = true;
+  try {
+    await vid.play();
+  } catch {
+    // Autoplay/audio policy fallback: retry muted.
+    state.videoMuted = true;
+    vid.muted = true;
+    await vid.play().catch(() => {});
+    showNotice("Audio playback was blocked by browser autoplay policy — started muted (click Audio to unmute).");
+  }
+  updateVideoTransportUI();
+  scheduleVideoTick();
+}
+
+async function stepVideoFrames(delta) {
+  if (!state.video || state.exporting) return;
+  stopVideoLoop();
+  const cur = state.video.video.currentTime || 0;
+  const next = Math.max(0, Math.min(state.video.duration || cur + 1, cur + delta / state.videoFps));
+  await seekVideo(state.video.video, next);
+  pushCurrentVideoFrame(true);
+  updateVideoTransportUI();
+}
+
+async function loadMediaFile(file) {
+  if (!file) return;
+  if (isVideoFile(file)) {
+    await loadVideoFile(file);
+  } else {
+    await loadImageFile(file);
+  }
+}
+
+async function loadVideoFile(file) {
+  if (!file || !state.session) return;
+  if (state.sessionPoisoned) {
+    showError("WASM Session Needs Refresh", formatPoisonBanner("Earlier Rust/WebGL2 panic locked the session."));
+    return;
+  }
+  if (state.exporting) {
+    showNotice("Please wait for the current export to finish before loading another file.");
+    return;
+  }
+  setLoading(true, `Loading video: ${file.name}...`);
+  try {
+    clearVideoMode();
+    const meta = await loadVideoElement(file);
+    meta.video.muted = state.videoMuted;
+    meta.video.addEventListener("ended", () => {
+      if (!state.video || state.video !== meta) return;
+      if (state.videoLoop && state.videoPlaying) {
+        meta.video.currentTime = state.videoTrimIn || 0;
+        meta.video.play().catch(() => {});
+      } else {
+        stopVideoLoop();
+      }
+    });
+
+    state.video = meta;
+    state.videoTrimIn = 0;
+    state.videoTrimOut = meta.duration || 0;
+    state.videoLastRenderedTime = -1;
+
+    $("btn-export-video").hidden = false;
+    $("btn-export").textContent = "Frame PNG";
+    updateVideoTransportUI();
+
+    clearError();
+    if (state.adapterInfo?.mode === "webgl2-compat") {
+      showNotice(
+        `Video loaded (${meta.width}×${meta.height}, ${formatTime(meta.duration)}). In WebGL2 + CPU mode, preview caps frames at 960px and skips frames during playback to stay responsive — Export Video renders every exact frame offline with audio!`,
+      );
+    } else {
+      showNotice(
+        `Video loaded (${meta.width}×${meta.height}, ${formatTime(meta.duration)}). Space = Play/Pause, ←/→ = Step frame, [ / ] = Trim, Export Video = offline frame-by-frame render.`,
+      );
+    }
+    pushCurrentVideoFrame(false);
+  } catch (err) {
+    clearVideoMode();
+    showError("Video Load Failed", String(err));
+  } finally {
+    setLoading(false);
+  }
+}
+
+function getExportClipBounds() {
+  if (!state.video) return { inTime: 0, outTime: 0, dur: 0 };
+  const total = state.video.duration || 0;
+  const inTime = Math.max(0, Math.min(total, state.videoTrimIn));
+  const rangeMode = $("vexp-range").value;
+  let outTime = state.videoTrimOut > inTime ? Math.min(total, state.videoTrimOut) : total;
+  if (rangeMode === "5s") {
+    outTime = Math.min(total, inTime + 5.0);
+  }
+  return { inTime, outTime, dur: Math.max(0.05, outTime - inTime) };
+}
+
+function updateVideoExportSummary() {
+  if (!state.video) return;
+  const fps = Number($("vexp-fps").value || 30);
+  const { inTime, outTime, dur } = getExportClipBounds();
+  const frames = Math.max(1, Math.round(dur * fps));
+  const fmt = $("vexp-format").value.toUpperCase();
+  const scaleVal = Number($("vexp-scale").value || 0);
+  const scaleTxt = scaleVal > 0 ? `≤ ${scaleVal}px` : "Native";
+  $("vexp-summary").textContent =
+    `${formatTime(inTime)} → ${formatTime(outTime)} (${dur.toFixed(2)}s) · ${frames} frames @ ${fps} fps · ${fmt} · ${scaleTxt}`;
+}
+
+async function openVideoExportDialog() {
+  if (!state.video || !state.session || state.exporting) return;
+  stopVideoLoop();
+  $("vexp-fps").value = String(state.videoFps);
+  $("vexp-progress-wrap").hidden = true;
+  $("vexp-cancel").hidden = true;
+  $("vexp-start").hidden = false;
+  $("vexp-start").disabled = false;
+  $("vexp-close").disabled = false;
+
+  const support = await probeVideoExportSupport(640, 480, Number($("vexp-fps").value || 30));
+  const mp4Opt = $("vexp-format").querySelector('option[value="mp4"]');
+  const webmOpt = $("vexp-format").querySelector('option[value="webm"]');
+  if (mp4Opt) {
+    mp4Opt.disabled = support.hasWebCodecs && !support.mp4Codec;
+    mp4Opt.textContent = support.mp4Codec ? "MP4 (H.264)" : "MP4 (H.264 unavailable in browser)";
+  }
+  if (webmOpt) {
+    webmOpt.textContent = support.webmCodec
+      ? `WebM (${support.webmCodec.startsWith("vp09") ? "VP9" : "VP8"})`
+      : "WebM (MediaRecorder fallback)";
+  }
+  if (mp4Opt?.disabled && $("vexp-format").value === "mp4") {
+    $("vexp-format").value = "webm";
+  }
+  updateVideoExportSummary();
+  $("video-export-dialog").showModal();
+}
+
+async function runVideoExport() {
+  if (!state.video || !state.session || state.sessionPoisoned || state.exporting) return;
+  const format = $("vexp-format").value;
+  const maxWidth = Number($("vexp-scale").value || 0);
+  const fps = Number($("vexp-fps").value || 30);
+  const keepAudio = $("vexp-audio").checked;
+  const { inTime, outTime } = getExportClipBounds();
+
+  const abort = new AbortController();
+  state.videoAbort = abort;
+  state.exporting = true;
+
+  $("vexp-progress-wrap").hidden = false;
+  $("vexp-progress-bar").style.width = "0%";
+  $("vexp-progress-text").textContent = "Preparing offline render...";
+  $("vexp-start").disabled = true;
+  $("vexp-close").disabled = true;
+  $("vexp-cancel").hidden = false;
+
+  const onProgress = (p) => {
+    $("vexp-progress-bar").style.width = `${p.pct}%`;
+    if (p.phase === "audio") {
+      $("vexp-progress-text").textContent = "Decoding audio track...";
+    } else if (p.phase === "muxing") {
+      $("vexp-progress-text").textContent = "Finalizing & muxing video...";
+    } else {
+      const etaTxt = p.etaSec != null && Number.isFinite(p.etaSec)
+        ? ` · ETA ${Math.ceil(p.etaSec)}s`
+        : "";
+      $("vexp-progress-text").textContent = `Frame ${p.frame} / ${p.totalFrames} (${p.pct}%)${etaTxt}`;
+    }
+  };
+
+  try {
+    const support = await probeVideoExportSupport(640, 480, fps);
+    const renderConfigBase = buildRenderPayload();
+    let result;
+    if (support.hasWebCodecs && (support.webmCodec || support.mp4Codec)) {
+      result = await exportVideoOffline({
+        videoMeta: state.video,
+        format,
+        fps,
+        inTime,
+        outTime,
+        maxWidth,
+        previewMaxEdge: previewMaxEdgeForMode(),
+        keepAudio,
+        renderConfigBase,
+        session: state.session,
+        onProgress,
+        signal: abort.signal,
+      });
+    } else {
+      result = await exportVideoMediaRecorder({
+        videoMeta: state.video,
+        canvas: $("ntscrt-canvas"),
+        fps,
+        inTime,
+        outTime,
+        renderAtTime: async (t) => {
+          const grabbed = state.videoGrabber.grab(state.video.video, previewMaxEdgeForMode());
+          if (!grabbed) return;
+          const frameIdx = Math.round(t * fps);
+          state.session.set_source_rgba(grabbed.width, grabbed.height, grabbed.rgba);
+          state.config.frame = frameIdx;
+          state.config.glitch.time = t;
+          renderNow({ allowDuringExport: true });
+        },
+        onProgress,
+        signal: abort.signal,
+      });
+    }
+
+    const url = URL.createObjectURL(result.blob);
+    const a = document.createElement("a");
+    const slug = (state.activePresetId || "ntscrt").replace(/[^a-z0-9-]+/gi, "-");
+    a.href = url;
+    a.download = `ntscrt-${slug}-${result.width}x${result.height}-${fps}fps.${result.ext}`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 6000);
+
+    const audioMsg = result.audioIncluded
+      ? "with audio"
+      : result.audioNote
+        ? `(${result.audioNote})`
+        : "(video only)";
+    $("vexp-progress-text").textContent =
+      `Done! Saved ${result.frames} frames (${result.width}×${result.height} ${result.ext.toUpperCase()}) ${audioMsg}.`;
+    showNotice(
+      `Exported ${result.frames} frames (${result.width}×${result.height} @ ${result.fps}fps, ${result.ext.toUpperCase()}) ${audioMsg}.`,
+    );
+  } catch (err) {
+    if (err?.name === "AbortError") {
+      $("vexp-progress-text").textContent = "Export cancelled.";
+    } else if (isWasmPoisonError(err)) {
+      recordSessionFailure("video_export", err);
+      showError("Export Panic (WASM Reset Needed)", formatPoisonBanner(String(err)));
+      $("video-export-dialog").close();
+    } else {
+      $("vexp-progress-text").textContent = `Export failed: ${String(err)}`;
+      showError("Video Export Failed", String(err));
+    }
+  } finally {
+    state.exporting = false;
+    state.videoAbort = null;
+    $("vexp-start").disabled = false;
+    $("vexp-close").disabled = false;
+    $("vexp-cancel").hidden = true;
+    pushCurrentVideoFrame(false);
+    updateVideoTransportUI();
+  }
+}
+
 function loadSourcePattern(idx) {
+  clearVideoMode();
   const pat = generatePattern(idx, 960, 720);
   state.sourceSize = { width: pat.width, height: pat.height };
   if (state.session && !state.sessionPoisoned && !state.exporting) {
@@ -1273,10 +1719,11 @@ async function loadImageFile(file) {
     return;
   }
   if (state.exporting) {
-    showNotice("Please wait for the current PNG export to finish before loading another image.");
+    showNotice("Please wait for the current export to finish before loading another image.");
     return;
   }
   try {
+    clearVideoMode();
     const bitmap = await createImageBitmap(file);
     // Keep very huge mobile camera shots reasonable for CPU ntsc-rs in Stage 1.
     const maxEdge = 1920;
@@ -1353,7 +1800,7 @@ async function exportPng() {
   } finally {
     state.exporting = false;
     btn.disabled = false;
-    btn.textContent = "Export PNG";
+    btn.textContent = state.video ? "Frame PNG" : "Export PNG";
   }
 }
 
@@ -1368,7 +1815,7 @@ function updateCompareUI() {
 function bindEvents() {
   $("file-input").addEventListener("change", (e) => {
     const file = e.target.files?.[0];
-    if (file) loadImageFile(file);
+    if (file) loadMediaFile(file);
     e.target.value = "";
   });
 
@@ -1384,7 +1831,109 @@ function bindEvents() {
   });
 
   $("btn-export").addEventListener("click", exportPng);
+  $("btn-export-video").addEventListener("click", openVideoExportDialog);
   $("notice-dismiss").addEventListener("click", hideNotice);
+
+  // Stage 2 video transport controls.
+  $("vid-play").addEventListener("click", toggleVideoPlay);
+  $("vid-prev").addEventListener("click", () => stepVideoFrames(-1));
+  $("vid-next").addEventListener("click", () => stepVideoFrames(1));
+
+  $("vid-seek").addEventListener("input", async (e) => {
+    if (!state.video || state.exporting) return;
+    const wasPlaying = state.videoPlaying;
+    if (wasPlaying) stopVideoLoop();
+    const t = Number(e.target.value || 0);
+    $("vid-time").textContent = `${formatTime(t)} / ${formatTime(state.video.duration)}`;
+    await seekVideo(state.video.video, t);
+    pushCurrentVideoFrame(true);
+    updateVideoTransportUI();
+  });
+
+  $("vid-set-in").addEventListener("click", () => {
+    if (!state.video) return;
+    const t = state.video.video.currentTime || 0;
+    state.videoTrimIn = Math.max(0, Math.min(t, (state.videoTrimOut || state.video.duration) - 0.1));
+    updateTrimBarUI();
+    updateVideoExportSummary();
+  });
+
+  $("vid-set-out").addEventListener("click", () => {
+    if (!state.video) return;
+    const t = state.video.video.currentTime || 0;
+    state.videoTrimOut = Math.min(state.video.duration, Math.max(t, state.videoTrimIn + 0.1));
+    updateTrimBarUI();
+    updateVideoExportSummary();
+  });
+
+  $("vid-clear-trim").addEventListener("click", () => {
+    if (!state.video) return;
+    state.videoTrimIn = 0;
+    state.videoTrimOut = state.video.duration || 0;
+    updateTrimBarUI();
+    updateVideoExportSummary();
+  });
+
+  $("vid-fps").addEventListener("change", (e) => {
+    state.videoFps = Number(e.target.value || 30);
+    if (state.video && state.config) {
+      state.config.frame = Math.round((state.video.video.currentTime || 0) * state.videoFps);
+      $("frame-input").value = String(state.config.frame);
+      scheduleRender();
+    }
+  });
+
+  $("vid-loop").addEventListener("click", () => {
+    state.videoLoop = !state.videoLoop;
+    updateVideoTransportUI();
+  });
+
+  $("vid-mute").addEventListener("click", () => {
+    state.videoMuted = !state.videoMuted;
+    if (state.video) state.video.video.muted = state.videoMuted;
+    updateVideoTransportUI();
+  });
+
+  // Video export modal controls.
+  ["vexp-format", "vexp-scale", "vexp-fps", "vexp-range"].forEach((id) => {
+    $(id).addEventListener("change", updateVideoExportSummary);
+  });
+  $("vexp-start").addEventListener("click", runVideoExport);
+  $("vexp-cancel").addEventListener("click", () => {
+    state.videoAbort?.abort();
+  });
+  $("vexp-close").addEventListener("click", () => {
+    if (!state.exporting) $("video-export-dialog").close();
+  });
+  $("video-export-dialog").addEventListener("cancel", (e) => {
+    if (state.exporting) {
+      e.preventDefault();
+      state.videoAbort?.abort();
+    }
+  });
+
+  // Keyboard shortcuts when video is loaded (ignore inside form fields).
+  window.addEventListener("keydown", (e) => {
+    if (!state.video || state.exporting) return;
+    const tag = (e.target?.tagName || "").toLowerCase();
+    if (tag === "input" || tag === "select" || tag === "textarea") return;
+    if ($("video-export-dialog").open || $("info-dialog").open) return;
+
+    if (e.code === "Space") {
+      e.preventDefault();
+      toggleVideoPlay();
+    } else if (e.code === "ArrowLeft") {
+      e.preventDefault();
+      stepVideoFrames(-1);
+    } else if (e.code === "ArrowRight") {
+      e.preventDefault();
+      stepVideoFrames(1);
+    } else if (e.key === "i" || e.key === "I" || e.key === "[") {
+      $("vid-set-in").click();
+    } else if (e.key === "o" || e.key === "O" || e.key === "]") {
+      $("vid-set-out").click();
+    }
+  });
 
   $("btn-reset-look").addEventListener("click", async () => {
     if (!state.meta) return;
@@ -1467,7 +2016,7 @@ function bindEvents() {
     e.preventDefault();
     ov.hidden = true;
     const file = e.dataTransfer?.files?.[0];
-    if (file) loadImageFile(file);
+    if (file) loadMediaFile(file);
   });
 
   // Compare split drag handle mapped directly into image UV x.

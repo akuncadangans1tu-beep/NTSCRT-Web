@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
   <meta name="color-scheme" content="dark" />
-  <title>NTSCRT Web — Full Pipeline (WebAssembly + WebGPU)</title>
+  <title>NTSCRT Web — Full Pipeline (Images + Video · WASM)</title>
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
@@ -14,12 +14,12 @@
         <span class="brand-mark" aria-hidden="true"></span>
         <span class="brand-title">NTSCRT</span>
         <span id="backend-badge" class="brand-badge">WEBGPU / WEBGL2 · WASM</span>
-        <span class="brand-sub">Stage 1 · Still Images</span>
+        <span class="brand-sub">Stage 2 · Images &amp; Video</span>
       </div>
 
       <div class="topbar-actions">
-        <label class="btn" for="file-input">Open Image</label>
-        <input id="file-input" type="file" accept="image/png,image/jpeg,image/webp" hidden />
+        <label class="btn" for="file-input">Open Media</label>
+        <input id="file-input" type="file" accept="image/png,image/jpeg,image/webp,video/mp4,video/webm,video/quicktime,video/*" hidden />
         <button id="btn-pattern" class="btn btn-ghost" type="button" title="Cycle built-in SMPTE / color ramp calibration patterns">Test Pattern</button>
         <button id="btn-compare" class="btn btn-ghost" type="button" aria-pressed="false" title="Toggle interactive Original / Processed split">Compare</button>
         <div class="export-group">
@@ -27,7 +27,10 @@
             <option value="0">Native Render</option>
             <option value="1920" selected>Max 1920px</option>
             <option value="1280">Max 1280px</option>
+            <option value="960">Max 960px</option>
+            <option value="640">Max 640px</option>
           </select>
+          <button id="btn-export-video" class="btn btn-accent" type="button" hidden>Export Video</button>
           <button id="btn-export" class="btn btn-accent" type="button">Export PNG</button>
         </div>
         <button id="btn-info" class="btn btn-ghost btn-icon" type="button" title="Adapter diagnostics, upstream commit, and licenses">Info</button>
@@ -54,13 +57,53 @@
             <span class="compare-label compare-label-right">NTSCRT</span>
           </div>
           <div id="drop-overlay" class="drop-overlay" hidden>
-            <div class="drop-card">Drop PNG, JPEG, or WebP image</div>
+            <div class="drop-card">Drop image (PNG/JPG/WebP) or video (MP4/WebM/MOV)</div>
           </div>
           <div id="loading-overlay" class="loading-overlay">
             <div class="loading-card">
               <div class="spinner" aria-hidden="true"></div>
               <div id="loading-text">Initializing NTSCRT WebAssembly &amp; graphics backend...</div>
-              <div class="loading-sub">Compiles real upstream WGSL compute shaders (downscale, VCR, TV receiver) &amp; librashader CRT runtime.</div>
+              <div class="loading-sub">Real upstream NTSCRT pipeline (Crop, Digital, NTSC, Downscale, VCR, Glitch, CRT shaders).</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="video-transport" id="video-transport" hidden aria-label="Video playback controls">
+          <div class="transport-row">
+            <div class="transport-buttons">
+              <button id="vid-prev" class="btn-tiny" type="button" title="Previous frame (Left Arrow)">◀</button>
+              <button id="vid-play" class="btn-tiny btn-play" type="button" title="Play / Pause (Space)">▶ Play</button>
+              <button id="vid-next" class="btn-tiny" type="button" title="Next frame (Right Arrow)">▶|</button>
+            </div>
+
+            <div class="transport-scrub">
+              <input id="vid-seek" type="range" min="0" max="1" step="0.01" value="0" aria-label="Video timeline position" />
+              <div class="transport-trim-bar" id="vid-trim-bar" aria-hidden="true">
+                <div class="transport-trim-range" id="vid-trim-range"></div>
+              </div>
+            </div>
+
+            <span id="vid-time" class="mono transport-time">0:00.00 / 0:00.00</span>
+          </div>
+
+          <div class="transport-row transport-row-sub">
+            <span id="vid-name" class="transport-name">—</span>
+            <div class="transport-options">
+              <button id="vid-set-in" class="btn-tiny" type="button" title="Set trim start (I)">[ In</button>
+              <button id="vid-set-out" class="btn-tiny" type="button" title="Set trim end (O)">Out ]</button>
+              <button id="vid-clear-trim" class="btn-tiny" type="button" title="Reset trim to full clip" hidden>Full</button>
+              <label class="transport-select-label" title="Target frame rate for stepping and export">
+                <span>FPS</span>
+                <select id="vid-fps" class="select-compact">
+                  <option value="15">15</option>
+                  <option value="24">24</option>
+                  <option value="29.97">29.97</option>
+                  <option value="30" selected>30</option>
+                  <option value="60">60</option>
+                </select>
+              </label>
+              <button id="vid-loop" class="btn-tiny active" type="button" aria-pressed="true" title="Loop playback">Loop</button>
+              <button id="vid-mute" class="btn-tiny" type="button" aria-pressed="false" title="Mute / Unmute audio preview">Audio</button>
             </div>
           </div>
         </div>
@@ -110,6 +153,69 @@
     </main>
   </div>
 
+  <dialog id="video-export-dialog" class="modal">
+    <div class="modal-head">
+      <h2>Export Video (Offline Frame-by-Frame)</h2>
+      <button id="vexp-close" class="btn btn-ghost btn-tiny" type="button">Close</button>
+    </div>
+    <div class="modal-body">
+      <p class="vexp-lead">
+        Renders every single frame offline through the real NTSCRT pipeline at constant FPS (zero dropped frames, even in WebGL2 + CPU compatibility mode). Original audio is muxed in sync when supported.
+      </p>
+      <div class="vexp-grid">
+        <label class="vexp-field">
+          <span>Container / Codec</span>
+          <select id="vexp-format" class="select-compact">
+            <option value="webm" selected>WebM (VP9 / VP8)</option>
+            <option value="mp4">MP4 (H.264)</option>
+          </select>
+        </label>
+        <label class="vexp-field">
+          <span>Output Max Width</span>
+          <select id="vexp-scale" class="select-compact">
+            <option value="0">Native Render</option>
+            <option value="1280">Max 1280px</option>
+            <option value="960" selected>Max 960px</option>
+            <option value="640">Max 640px</option>
+            <option value="480">Max 480px (fast CPU)</option>
+          </select>
+        </label>
+        <label class="vexp-field">
+          <span>Frame Rate</span>
+          <select id="vexp-fps" class="select-compact">
+            <option value="15">15 fps (fast VHS feel)</option>
+            <option value="24">24 fps</option>
+            <option value="29.97">29.97 fps (NTSC)</option>
+            <option value="30" selected>30 fps</option>
+            <option value="60">60 fps</option>
+          </select>
+        </label>
+        <label class="vexp-field">
+          <span>Clip Range</span>
+          <select id="vexp-range" class="select-compact">
+            <option value="trim" selected>Current Trim / Full</option>
+            <option value="5s">Quick Test (First 5s from In)</option>
+          </select>
+        </label>
+      </div>
+      <label class="vexp-check">
+        <input id="vexp-audio" type="checkbox" checked />
+        <span>Keep original audio (Opus in WebM / AAC in MP4)</span>
+      </label>
+      <div id="vexp-summary" class="vexp-summary mono">—</div>
+      <div id="vexp-progress-wrap" class="vexp-progress-wrap" hidden>
+        <div class="vexp-progress-track">
+          <div id="vexp-progress-bar" class="vexp-progress-bar"></div>
+        </div>
+        <div id="vexp-progress-text" class="mono vexp-progress-text">Preparing...</div>
+      </div>
+      <div class="vexp-actions">
+        <button id="vexp-cancel" class="btn btn-ghost" type="button" hidden>Cancel</button>
+        <button id="vexp-start" class="btn btn-accent" type="button">Start Export</button>
+      </div>
+    </div>
+  </dialog>
+
   <dialog id="info-dialog" class="modal">
     <div class="modal-head">
       <h2>NTSCRT Web — Runtime &amp; Third-Party Notices</h2>
@@ -121,14 +227,14 @@
         <code>Crop</code> → <code>Digital Video (DCT / Video 1 codec)</code> → <code>NTSC (ntsc-rs)</code> →
         <code>Downscale</code> → <code>VCR</code> →
         <code>Glitch / TV Receiver</code> → <code>CRT Shaders (librashader-runtime-wgpu)</code>.
-        Everything executes locally in your browser; images never leave your device.
+        Everything executes locally in your browser; media never leaves your device.
       </p>
       <div class="diag-grid" id="diag-grid"></div>
-      <h3>Stage 1 Scope Notes</h3>
+      <h3>Stage 2 Scope Notes</h3>
       <ul class="notes-list">
         <li>Supports PNG, JPEG, and WebP still images with lossless PNG export.</li>
-        <li>Video import, WebCodecs export, timeline keyframes, and the multi-frame Screen Loop (Howlaround) feedback pass are deferred to Stage 2.</li>
-        <li>Presets inside <code>Screen Loop/</code> still apply their Downscale, NTSC, VCR, Glitch, and CRT shader settings cleanly.</li>
+        <li>Supports MP4/WebM/MOV video import, live playback with audio, frame-stepping, In/Out trim, and offline frame-by-frame WebM/MP4 export via WebCodecs (with MediaRecorder fallback if WebCodecs is unavailable).</li>
+        <li>Timeline keyframes and the multi-frame Screen Loop (Howlaround) feedback pass remain future scope. Presets inside <code>Screen Loop/</code> still apply their Downscale, NTSC, VCR, Glitch, and CRT shader settings cleanly.</li>
       </ul>
       <h3>Licenses &amp; Upstream Credits</h3>
       <ul class="notes-list">
@@ -136,6 +242,7 @@
         <li><strong>ntsc-rs</strong> (valadaptive/ntsc-rs) — MIT / ISC / Apache-2.0.</li>
         <li><strong>librashader v0.12.1</strong> (SnowflakePowered/librashader) — MPL-2.0 / GPL-3.0-only.</li>
         <li><strong>libretro/slang-shaders</strong> — per-shader licenses (including GPL-2.0+ for <code>crt-royale</code>, GPL for <code>crt-aperture</code> &amp; <code>crt-easymode</code>, MIT for <code>crt-hyllian</code>, public domain for <code>crtsim</code>).</li>
+        <li><strong>webm-muxer 5.1.4 &amp; mp4-muxer 5.2.2</strong> (Vanilagy) — MIT License (vendored under <code>vendor/</code>).</li>
       </ul>
       <div class="license-links">
         <a href="assets/licenses/THIRD_PARTY_NOTICES.md" target="_blank" rel="noreferrer">THIRD_PARTY_NOTICES.md</a>
