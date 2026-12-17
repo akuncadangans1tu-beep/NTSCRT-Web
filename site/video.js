@@ -583,6 +583,7 @@ export async function exportVideoMediaRecorder({
   fps,
   inTime,
   outTime,
+  maxWidth = 0,
   renderAtTime,
   onProgress,
   signal,
@@ -597,7 +598,28 @@ export async function exportVideoMediaRecorder({
     "video/mp4",
   ].find((m) => MediaRecorder.isTypeSupported?.(m)) || "";
 
-  const stream = canvas.captureStream(fps);
+  // Honor the Output Width select (the WebCodecs path scales export_rgba to
+  // the exact chosen width; this fallback must match). Record an aspect-scaled
+  // output canvas instead of the preview canvas whenever a width is chosen.
+  let outCanvas = canvas;
+  let blitToOut = null;
+  if (maxWidth > 0 && canvas.width > 0 && canvas.height > 0 && canvas.width !== maxWidth) {
+    const outH = Math.max(1, Math.round((canvas.height * maxWidth) / canvas.width));
+    const scaled = document.createElement("canvas");
+    scaled.width = maxWidth;
+    scaled.height = outH;
+    const scaledCtx = scaled.getContext("2d");
+    scaledCtx.imageSmoothingEnabled = true;
+    scaledCtx.imageSmoothingQuality = "high";
+    outCanvas = scaled;
+    blitToOut = () => scaledCtx.drawImage(canvas, 0, 0, maxWidth, outH);
+  }
+  const renderFrame = async (t) => {
+    await renderAtTime(t);
+    if (blitToOut) blitToOut();
+  };
+
+  const stream = outCanvas.captureStream(fps);
   const rec = new MediaRecorder(stream, mime ? { mimeType: mime } : undefined);
   const chunks = [];
   rec.ondataavailable = (ev) => {
@@ -608,7 +630,7 @@ export async function exportVideoMediaRecorder({
   const prevTime = videoMeta.video.currentTime;
   videoMeta.video.pause();
   await seekVideo(videoMeta.video, inTime);
-  await renderAtTime(inTime);
+  await renderFrame(inTime);
 
   const duration = Math.max(0.1, outTime - inTime);
   const start = performance.now();
@@ -620,7 +642,7 @@ export async function exportVideoMediaRecorder({
       const t = inTime + elapsed;
       if (t >= outTime) break;
       await seekVideo(videoMeta.video, t);
-      await renderAtTime(t);
+      await renderFrame(t);
       onProgress?.({
         phase: "video",
         frame: Math.round(elapsed * fps),
@@ -642,8 +664,8 @@ export async function exportVideoMediaRecorder({
   return {
     blob: new Blob(chunks, { type: outMime }),
     ext,
-    width: canvas.width,
-    height: canvas.height,
+    width: outCanvas.width,
+    height: outCanvas.height,
     frames: Math.round(duration * fps),
     fps,
     codec: outMime,

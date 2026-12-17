@@ -1743,6 +1743,7 @@ async function runVideoExport() {
         fps,
         inTime,
         outTime,
+        maxWidth,
         renderAtTime: async (t) => {
           const grabbed = state.videoGrabber.grab(state.video.video, previewMaxEdgeForMode());
           if (!grabbed) return;
