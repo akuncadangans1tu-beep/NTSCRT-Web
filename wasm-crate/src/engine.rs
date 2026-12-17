@@ -1165,7 +1165,10 @@ impl WebEngine {
         let map_res = rx.await.map_err(|_| anyhow!("readback channel cancelled"))?;
         map_res.map_err(|e| anyhow!("GPU buffer readback failed: {e:?}"))?;
 
-        let data = read_buf.slice(..).get_mapped_range();
+        let data = read_buf
+            .slice(..)
+            .get_mapped_range()
+            .map_err(|e| anyhow!("GPU buffer map failed: {e:?}"))?;
         let mut rgba = Vec::with_capacity((row_bytes * h) as usize);
         if stride == row_bytes {
             rgba.extend_from_slice(&data[..(row_bytes * h) as usize]);

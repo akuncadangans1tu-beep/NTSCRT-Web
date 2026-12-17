@@ -63,10 +63,11 @@ git push -u origin main
 
 ## What Changed From Upstream `NTSCRT`
 
-`scripts/prepare-upstream.py` pulls pinned upstream commit `252d2c93c8fd9b032219638834dd107e0fa4283b` cleanly in CI without committing vendor forks. The only two targeted patches applied to upstream source are in `port/engine/src/glitch/stage.rs`:
+`scripts/prepare-upstream.py` pulls pinned upstream commit `252d2c93c8fd9b032219638834dd107e0fa4283b` cleanly in CI without committing vendor forks. Only minimal targeted patches are applied to upstream source for `wgpu 30` and `wasm32`:
 
-1. `bind_group_layouts: &[&layout]` -> `bind_group_layouts: &[Some(&layout)]` for `wgpu 30`.
-2. `#[cfg(not(target_arch = "wasm32"))]` guard around `std::thread::spawn` in `start_rerun` (`background` is always `false` in the browser so glitch runs synchronously).
+1. `port/engine/src/glitch/stage.rs`: `bind_group_layouts: &[&layout]` -> `bind_group_layouts: &[Some(&layout)]` for `wgpu 30`.
+2. `port/engine/src/glitch/stage.rs`: `#[cfg(not(target_arch = "wasm32"))]` guard around `std::thread::spawn` in `start_rerun` (plus explicit `result` type annotation) so glitch runs synchronously in the browser.
+3. `port/engine/src/glitch/vcr.rs`: unwrap `get_mapped_range_mut()` (`Result<BufferViewMut, MapRangeError>` in `wgpu 30`).
 
 `ntsc-rs` is built with `default-features = false` to drop `rayon-core`/`num_cpus`, and `ntscrt-codec` runs automatically on Rayon's single-threaded `wasm32-unknown-unknown` fallback.
 

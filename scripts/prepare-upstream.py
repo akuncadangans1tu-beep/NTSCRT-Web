@@ -99,6 +99,13 @@ def patch_glitch_stage(text: str) -> str:
 
     # 2) std::thread::spawn panics on wasm32-unknown-unknown. The web engine
     # always keeps `background = false`, so start_rerun is never called on wasm32.
+    # Give `result` an explicit type so it still infers when the spawn closure is cfg'd out.
+    old_result = "        let result = Arc::new(Mutex::new(None));"
+    new_result = "        let result: Arc<Mutex<Option<(Simulator, Vec<Snapshot>)>>> = Arc::new(Mutex::new(None));"
+    if old_result not in text:
+        raise RuntimeError(f"Expected snippet not found in glitch/stage.rs: {old_result}")
+    text = text.replace(old_result, new_result, 1)
+
     old_spawn = "        std::thread::spawn(move || {"
     new_spawn = (
         "        #[cfg(target_arch = \"wasm32\")]\n"
@@ -127,6 +134,15 @@ def patch_glitch_stage(text: str) -> str:
     text = text.replace(old_rerun, new_rerun, 1)
 
     return text
+
+
+def patch_glitch_vcr(text: str) -> str:
+    # wgpu 30 returns Result<BufferViewMut, MapRangeError> from get_mapped_range_mut().
+    old_map = "fm_taps.slice(..).get_mapped_range_mut().copy_from_slice(bytemuck::cast_slice(&taps));"
+    new_map = 'fm_taps.slice(..).get_mapped_range_mut().expect("vcr fm taps mapped").copy_from_slice(bytemuck::cast_slice(&taps));'
+    if old_map not in text:
+        raise RuntimeError(f"Expected snippet not found in glitch/vcr.rs: {old_map}")
+    return text.replace(old_map, new_map, 1)
 
 
 WEB_ENGINE_CARGO_TOML = """\
@@ -401,6 +417,9 @@ def build_web_engine() -> None:
         dst.parent.mkdir(parents=True, exist_ok=True)
         if rel == "glitch/stage.rs":
             patched = patch_glitch_stage(src.read_text(encoding="utf-8"))
+            dst.write_text(patched, encoding="utf-8")
+        elif rel == "glitch/vcr.rs":
+            patched = patch_glitch_vcr(src.read_text(encoding="utf-8"))
             dst.write_text(patched, encoding="utf-8")
         else:
             shutil.copy2(src, dst)
