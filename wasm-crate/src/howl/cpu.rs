@@ -40,32 +40,45 @@ pub fn blur(tv: &mut [u8], w: u32, h: u32, sigma: f64) {
     if radius < 1 {
         return;
     }
-    let (wi, hi) = (w as usize, h as usize);
     let sigma2 = (sigma * sigma) as f32;
     let mut tmp = vec![0u8; tv.len()];
-    for (src, dst, dx, dy) in [
-        (tv as &[u8], &mut tmp[..], 1i32, 0i32),
-        (tmp.as_slice(), &mut tv[..], 0i32, 1i32),
-    ] {
-        for y in 0..hi {
-            for x in 0..wi {
-                let (mut ar, mut ag, mut ab, mut aw) = (0f32, 0f32, 0f32, 0f32);
-                for k in -radius..=radius {
-                    let wk = (-0.5f32 * (k * k) as f32 / sigma2).exp();
-                    let px = (x as i32 + dx * k).clamp(0, w as i32 - 1) as usize;
-                    let py = (y as i32 + dy * k).clamp(0, h as i32 - 1) as usize;
-                    let i = (py * wi + px) * 4;
-                    ar += src[i] as f32 * wk;
-                    ag += src[i + 1] as f32 * wk;
-                    ab += src[i + 2] as f32 * wk;
-                    aw += wk;
-                }
-                let o = (y * wi + x) * 4;
-                dst[o] = (ar / aw).round().clamp(0.0, 255.0) as u8;
-                dst[o + 1] = (ag / aw).round().clamp(0.0, 255.0) as u8;
-                dst[o + 2] = (ab / aw).round().clamp(0.0, 255.0) as u8;
-                dst[o + 3] = src[o + 3];
+    // Two sequential passes (an array of both would hold overlapping
+    // borrows of tv and tmp at once).
+    blur_pass(tv, &mut tmp, w, h, sigma2, radius, 1, 0);
+    blur_pass(&tmp, tv, w, h, sigma2, radius, 0, 1);
+}
+
+/// One separable gaussian pass of `howl_blur`: `dir` `(dx, dy)` steps the
+/// source; the alpha channel passes through untouched.
+fn blur_pass(
+    src: &[u8],
+    dst: &mut [u8],
+    w: u32,
+    h: u32,
+    sigma2: f32,
+    radius: i32,
+    dx: i32,
+    dy: i32,
+) {
+    let (wi, hi) = (w as usize, h as usize);
+    for y in 0..hi {
+        for x in 0..wi {
+            let (mut ar, mut ag, mut ab, mut aw) = (0f32, 0f32, 0f32, 0f32);
+            for k in -radius..=radius {
+                let wk = (-0.5f32 * (k * k) as f32 / sigma2).exp();
+                let px = (x as i32 + dx * k).clamp(0, w as i32 - 1) as usize;
+                let py = (y as i32 + dy * k).clamp(0, h as i32 - 1) as usize;
+                let i = (py * wi + px) * 4;
+                ar += src[i] as f32 * wk;
+                ag += src[i + 1] as f32 * wk;
+                ab += src[i + 2] as f32 * wk;
+                aw += wk;
             }
+            let o = (y * wi + x) * 4;
+            dst[o] = (ar / aw).round().clamp(0.0, 255.0) as u8;
+            dst[o + 1] = (ag / aw).round().clamp(0.0, 255.0) as u8;
+            dst[o + 2] = (ab / aw).round().clamp(0.0, 255.0) as u8;
+            dst[o + 3] = src[o + 3];
         }
     }
 }
