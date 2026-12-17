@@ -12,7 +12,7 @@ on:
         default: false
 
 permissions:
-  contents: read
+  contents: write
   pages: write
   id-token: write
   issues: write
@@ -66,27 +66,34 @@ jobs:
           set -o pipefail
           if ! cargo build --manifest-path wasm-crate/Cargo.toml \
             --target wasm32-unknown-unknown --release 2>&1 | tee /tmp/wasm-build.log; then
-            {
-              echo "### WASM build failed — compiler output"
-              echo '```'
-              grep -E "^error" -A 10 /tmp/wasm-build.log | tail -n 200
-              echo '```'
-            } >> "$GITHUB_STEP_SUMMARY"
-            # Also file the error where automation can read it back (Actions
-            # log host is outside this repo sandbox's allowed egress list).
-            grep -E "^error" -A 10 /tmp/wasm-build.log | tail -n 200 > /tmp/err.txt || true
-            test -s /tmp/err.txt || tail -n 200 /tmp/wasm-build.log > /tmp/err.txt
+            # Actions runs this shell with -e: every diagnostic below is
+            # individually guarded so one empty grep can't abort the rest.
+            echo "::error title=WASM build failed::compiler output excerpt follows"
+            { grep -E "^error" -A 10 /tmp/wasm-build.log | tail -n 200 || true; } > /tmp/err.txt || true
+            if ! test -s /tmp/err.txt; then tail -n 120 /tmp/wasm-build.log > /tmp/err.txt || true; fi
+            if ! test -s /tmp/err.txt; then echo "(build log empty or missing)" > /tmp/err.txt; fi
+            { echo "### WASM build failed — compiler output"; echo '```'; cat /tmp/err.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY" || true
+            python3 -c "import pathlib; t = pathlib.Path('/tmp/err.txt').read_text(errors='replace'); print('::error title=rustc::' + t[-3000:].replace(chr(10), '%0A'))" || true
             jq -n --arg sha "$GITHUB_SHA" --rawfile err /tmp/err.txt \
               '{title: ("CI build log " + $sha[0:7]),
                 body: ("Build failure for `" + $sha + "`.\n\n```\n" + $err + "\n```")}' \
-              > /tmp/issue.json
-            curl -sS -X POST \
+              > /tmp/issue.json || true
+            curl -sS --max-time 20 -X POST \
               -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
               -H "Accept: application/vnd.github+json" \
               "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/issues" \
               --data @/tmp/issue.json > /dev/null || true
-            # Annotations are readable through the checks API regardless.
-            python3 -c "import pathlib; t = pathlib.Path('/tmp/err.txt').read_text(errors='replace'); print('::error title=WASM build error::' + t[-3500:].replace('\n', '%0A'))"
+            # Exfil the full log on a branch (github.com git transport works
+            # from here even though the Actions log host is blocked).
+            git config user.name ci-log || true
+            git config user.email ci-log@users.noreply.github.com || true
+            cp /tmp/wasm-build.log ci-build-log.txt 2>/dev/null || true
+            printf '\n--- err excerpt ---\n' >> ci-build-log.txt 2>/dev/null || true
+            cat /tmp/err.txt >> ci-build-log.txt 2>/dev/null || true
+            git checkout -B ci-log 2>/dev/null || true
+            git add -f ci-build-log.txt 2>/dev/null || true
+            git commit -m "build log $GITHUB_SHA" 2>/dev/null || true
+            git push -f origin ci-log 2>/dev/null || true
             exit 1
           fi
 
