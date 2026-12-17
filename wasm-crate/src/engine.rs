@@ -2352,7 +2352,7 @@ impl WebEngine {
         // Stage 1: acquire, converting to a fully owned result so no borrow of
         // `self.surface` can outlive this statement (the self-heal below needs
         // `&mut self`).
-        let acquired: Result<wgpu::Texture, String> = match self.surface.get_current_texture() {
+        let acquired: Result<wgpu::SurfaceTexture, String> = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(t) | wgpu::CurrentSurfaceTexture::Suboptimal(t) => {
                 Ok(t)
             }
@@ -2360,7 +2360,7 @@ impl WebEngine {
         };
         let frame = match acquired {
             Ok(t) => t,
-            first_err => {
+            Err(first_err) => {
                 // Self-heal: a dead or browser-invalidated swapchain (common
                 // after mobile blur/visibility reclaim) — reconfigure once and
                 // retry before giving up with an error banner.
