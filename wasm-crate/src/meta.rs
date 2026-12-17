@@ -148,7 +148,7 @@ pub struct VcrConditionMeta {
     pub values: BTreeMap<String, f64>,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub struct ShaderParamMeta {
     pub name: String,
     pub description: String,

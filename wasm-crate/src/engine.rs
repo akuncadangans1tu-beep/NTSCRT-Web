@@ -146,6 +146,7 @@ struct LoadedChain {
     chain: FilterChainWgpu,
     /// Baseline defaults (shader pack initial -> slangp override -> NTSCRT app_shader_defaults).
     defaults: HashMap<String, f32>,
+    #[allow(dead_code)]
     params_meta: Vec<ShaderParamMeta>,
 }
 
@@ -906,29 +907,18 @@ impl WebEngine {
         let want_shader = cfg.shader.as_ref().filter(|s| s.enabled && s.preset.is_some());
         let (rendered, render_multiple) = if let Some(scfg) = want_shader {
             let requested_id = scfg.preset.as_deref().unwrap_or("royale");
-            let loaded = self.chain.as_mut().ok_or_else(|| {
-                anyhow!("CRT shader '{requested_id}' is not loaded yet")
-            })?;
-            if loaded.id != requested_id {
-                return Err(anyhow!(
-                    "CRT shader '{requested_id}' must be loaded before rendering (currently '{}')",
-                    loaded.id
-                ));
-            }
-            // Apply runtime parameters (resetting any omitted overrides to defaults).
-            let mut next = loaded.defaults.clone();
-            if let Some(overrides) = &scfg.params {
-                for (k, v) in overrides {
-                    if v.is_finite() {
-                        next.insert(k.clone(), *v);
-                    }
+            // Validate shader readiness first so we can safely borrow `self` for downscaling
+            // before taking `&mut self.chain`.
+            match self.chain.as_ref() {
+                None => return Err(anyhow!("CRT shader '{requested_id}' is not loaded yet")),
+                Some(loaded) if loaded.id != requested_id => {
+                    return Err(anyhow!(
+                        "CRT shader '{requested_id}' must be loaded before rendering (currently '{}')",
+                        loaded.id
+                    ));
                 }
+                Some(_) => {}
             }
-            loaded.chain.parameters().update_parameters(|map| {
-                for (k, v) in &next {
-                    map.insert(k.as_str().into(), *v);
-                }
-            });
 
             // Match NTSCRT's exact `shader_input` + even `render_multiple` rules,
             // capped safely to the browser GPU's `max_texture_dimension_2d`.
@@ -954,6 +944,22 @@ impl WebEngine {
             } else {
                 chain_input
             };
+
+            let loaded = self.chain.as_mut().expect("checked loaded");
+            // Apply runtime parameters (resetting any omitted overrides to defaults).
+            let mut next = loaded.defaults.clone();
+            if let Some(overrides) = &scfg.params {
+                for (k, v) in overrides {
+                    if v.is_finite() {
+                        next.insert(k.clone(), *v);
+                    }
+                }
+            }
+            loaded.chain.parameters().update_parameters(|map| {
+                for (k, v) in &next {
+                    map.insert(k.as_str().into(), *v);
+                }
+            });
 
             let mult = preview::render_multiple_within(safe_in, preview::MIN_RENDER_MULTIPLE, max_dim);
             let render_size = (safe_in.0.saturating_mul(mult).min(max_dim), safe_in.1.saturating_mul(mult).min(max_dim));
@@ -1129,7 +1135,7 @@ impl WebEngine {
                     | wgpu::TextureUsages::COPY_SRC,
                 "export scaled",
             );
-            self.dispatch_downscale(&enc, &self.area_pipe, &rendered, &out, &[rw, rh, cap, nh], (cap, nh));
+            self.dispatch_downscale(&mut enc, &self.area_pipe, &rendered, &out, &[rw, rh, cap, nh], (cap, nh));
             out
         } else {
             rendered
