@@ -2,6 +2,7 @@
 
 mod cpu_compute;
 mod engine;
+pub mod howl;
 mod meta;
 
 use engine::{RenderConfig, WebEngine};
