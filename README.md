@@ -50,10 +50,13 @@ git push -u origin main
   - Deterministic offline frame-by-frame **Export Video** via WebCodecs + vendored pure-ESM MIT muxers (`site/vendor/webm-muxer.mjs` & `site/vendor/mp4-muxer.mjs`): exact constant-FPS output (never drops frames even on slow CPU compatibility mode), progress + ETA + Cancel, optional original audio muxing (Opus in WebM / AAC in MP4), and automatic `MediaRecorder` real-time fallback if WebCodecs is unavailable
   - Real `finnmckenty/NTSCRT` math across every video frame (advancing `frame` and `glitch.time` per frame)
   - All 51 official `presets/*.json` bundled in CI, interactive Original / Processed split comparison, lossless PNG / Frame PNG export, and real `ntsc-rs` JSON import/export
+  - Animated **GIF export** (vendored MIT `gifenc`; silent, with an honest size warning) alongside MP4/WebM
+  - **Timeline keyframes** over video clips: whole-state snapshots (NTSC / Glitch / Digital / CRT params) at the playhead, interpolated with upstream `Timeline.swift` / `port/engine/src/timeline.rs` easing rules and applied to preview, WebCodecs exports, GIF, and the MediaRecorder fallback
+  - **Screen Loop / Howlaround** multi-frame feedback (`wasm-crate/src/howl/`): upstream's 23 camera knobs, pose/screen geometry, and run-up plan, with the `howl.wgsl` camera + blur kernels ported to CPU (one path for WebGPU and WebGL2) and the TV ring fed through the same CRT chain every pass; `Screen Loop/` presets apply their camera settings
+  - **Persistent inter-frame `DigitalVideoRenderer` state** across video frames and exports (a new source asset resets it)
 - **Future scope:**
-  - Timeline keyframes and GIF export
-  - Screen Loop / Howlaround multi-frame feedback pass (`Screen Loop/` presets still load and apply their Downscale, NTSC, VCR, Glitch, and CRT settings)
-  - Persistent inter-frame `DigitalVideoRenderer` state (currently `engine.rs` resets `DigitalVideoRenderer::new()` per frame)
+  - Screen Loop's camcorder counter (wasm has no font files — upstream also burns in none without a font) and the preview's green-dot drag pad
+  - `crt-easymode` on phones (see caveats below)
 - **Dual backend & browser / hardware requirements:**
   - **Primary (WebGPU):** runs `downscale.wgsl`, `vcr.wgsl`, `glitch.wgsl`, and `librashader-runtime-wgpu` on the GPU. If hardware WebGPU is unavailable, it automatically retries with `force_fallback_adapter: true` (software WebGPU).
   - **Automatic Compatibility Fallback (WebGL2 + CPU WASM):** on older GPUs without WebGPU (for example, **Intel HD Graphics 3000**) or browsers without `navigator.gpu`, the app automatically falls back **with zero browser flags** to exact 1:1 Rust/WASM CPU ports of `downscale.wgsl`, `vcr.wgsl`, and `glitch.wgsl` (`wasm-crate/src/cpu_compute.rs`), fed verbatim by upstream `vcr::uniforms` / `vcr::bank` / `vcr::fm_band_taps` / `receiver::draw_constants` / `CompositeSignal::signal_taps`. CRT shaders run through `wgpu`'s `webgl` (`Backends::GL` / WebGL2) backend; if a heavy shader exceeds WebGL2 limits, lighter packed shaders (`easymode`, `aperture`, `hyllian`, `glow_gauss`, `glow_lanczos`, `royale`) are tried automatically (`sim` is excluded from auto-selection due to an upstream `librashader-reflect` `PassFeedback0_` limitation).
