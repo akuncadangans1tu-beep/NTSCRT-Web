@@ -291,6 +291,9 @@ pub struct WebEngine {
     prepared: Option<PreparedTextures>,
     compat_cache: Option<CompatStageCache>,
     last_cpu_ms: f64,
+    /// Mean per-pixel chroma span (max-min, 0..255) of the last CPU-processed
+    /// frame; -1 until the first render. Powers the in-app NTSC debug readout.
+    last_chroma_meter: f64,
 }
 
 fn now_ms() -> f64 {
@@ -374,6 +377,19 @@ fn apply_ntsc_inplace(
     effect.apply_effect_to_yiq(&mut view, frame, [1.0, 1.0]);
     view.write_to_strided_buffer::<Rgbx, u8, _>(&mut image.rgba, blit, DeinterlaceMode::Bob, ());
     Ok(())
+}
+
+/// Mean per-pixel chroma span (max(r,g,b) - min(r,g,b)) over an RGBA buffer.
+/// ~0 means the image is grayscale; SMPTE-style content typically lands 30-80.
+fn mean_chroma_span(rgba: &[u8]) -> f64 {
+    let mut sum = 0.0f64;
+    let mut n = 0u64;
+    for px in rgba.chunks_exact(4) {
+        let (r, g, b) = (px[0] as f64, px[1] as f64, px[2] as f64);
+        sum += r.max(g).max(b) - r.min(g).min(b);
+        n += 1;
+    }
+    if n == 0 { 0.0 } else { sum / n as f64 }
 }
 
 fn parse_crop(cfg: Option<&CropConfig>) -> Option<Crop> {
@@ -841,6 +857,7 @@ impl WebEngine {
             prepared: None,
             compat_cache: None,
             last_cpu_ms: 0.0,
+            last_chroma_meter: -1.0,
         })
     }
 
@@ -935,6 +952,10 @@ impl WebEngine {
 
         self.chain = Some(LoadedChain { id, chain, defaults, params_meta: params_meta.clone() });
         Ok(params_meta)
+    }
+
+    pub fn ntsc_chroma_meter(&self) -> f64 {
+        self.last_chroma_meter
     }
 
     pub fn loaded_shader_id(&self) -> Option<&str> {
@@ -1132,6 +1153,7 @@ impl WebEngine {
                     );
                     let cropped_tex = if need_compare { Some(processed_tex.clone()) } else { None };
                     let cpu = if is_compat { Some(src_ref.clone()) } else { None };
+                    self.last_chroma_meter = mean_chroma_span(&src_ref.rgba);
                     ((source_width, source_height), cropped_tex, processed_tex, cpu, true)
                 } else {
                     let mut processed_img = {
@@ -1183,6 +1205,7 @@ impl WebEngine {
                     if let Some(ref json) = ntsc_json {
                         apply_ntsc_inplace(&mut processed_img, json, frame, &mut self.yiq_scratch)?;
                     }
+                    self.last_chroma_meter = mean_chroma_span(&processed_img.rgba);
 
                     let processed_tex = upload_rgba_into(
                         &self.device,
