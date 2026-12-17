@@ -1,12 +1,11 @@
 //! `wasm-bindgen` entry points for the full Stage 1 finnmckenty/NTSCRT web app.
 
+mod cpu_compute;
 mod engine;
 mod meta;
 
 use engine::{RenderConfig, WebEngine};
 use wasm_bindgen::prelude::*;
-use wasm_bindgen::JsCast;
-use web_sys::HtmlCanvasElement;
 
 #[wasm_bindgen(start)]
 pub fn start() {
@@ -27,18 +26,10 @@ pub struct NtScrtSession {
 
 #[wasm_bindgen]
 impl NtScrtSession {
-    /// Initialize WebGPU on the target `<canvas>` element and compile all
-    /// built-in NTSCRT compute pipelines (`downscale.wgsl`, `vcr.wgsl`, `glitch.wgsl`).
+    /// Initialize WebGPU (with automatic WebGL2 + CPU-WASM fallback for older GPUs
+    /// such as Intel HD Graphics 3000) on the target `<canvas>` element.
     pub async fn create(canvas_id: String) -> Result<NtScrtSession, JsValue> {
-        let window = web_sys::window().ok_or_else(|| JsValue::from_str("no browser window"))?;
-        let document = window.document().ok_or_else(|| JsValue::from_str("no document"))?;
-        let canvas: HtmlCanvasElement = document
-            .get_element_by_id(&canvas_id)
-            .ok_or_else(|| JsValue::from_str(&format!("canvas #{canvas_id} not found")))?
-            .dyn_into()
-            .map_err(|_| JsValue::from_str("target element is not a <canvas>"))?;
-
-        let engine = WebEngine::init(canvas)
+        let engine = WebEngine::init(&canvas_id)
             .await
             .map_err(|e| JsValue::from_str(&format!("{e:#}")))?;
         Ok(NtScrtSession { engine })

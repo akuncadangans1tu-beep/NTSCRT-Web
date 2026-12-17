@@ -1,7 +1,9 @@
-//! Async WebGPU implementation of the full Stage 1 finnmckenty/NTSCRT still-image
-//! pipeline, reusing NTSCRT's unmodified `ntsc-rs`, `ntscrt-codec`, `crop.rs`,
-//! `downscale.wgsl`, `preview.rs`, `glitch/vcr.{rs,wgsl}`, and `glitch/stage.{rs,wgsl}`
-//! alongside `librashader-runtime-wgpu` v0.12.1 (`wgsl_preset_pack`).
+//! Dual-backend implementation of the full Stage 1 finnmckenty/NTSCRT still-image
+//! pipeline:
+//! - Primary: **WebGPU** (`downscale.wgsl`, `vcr.wgsl`, `glitch.wgsl`, `librashader-runtime-wgpu`)
+//! - Auto fallback: **WebGL2 + CPU WASM** (`cpu_compute.rs` 1:1 ports of the three WGSL
+//!   compute shaders + `librashader-runtime-wgpu` on `wgpu::Backends::GL`), enabling the
+//!   real NTSCRT pipeline with zero browser flags on GPUs without WebGPU (e.g. Intel HD 3000).
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
@@ -30,13 +32,23 @@ use ntscrt_web_engine::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use web_sys::HtmlCanvasElement;
+use wasm_bindgen::JsCast;
+use web_sys::{Document, HtmlCanvasElement};
 
+use crate::cpu_compute;
 use crate::meta::ShaderParamMeta;
 
 const BLIT_WGSL: &str = include_str!("blit.wgsl");
 /// Safety ceiling matching desktop NTSCRT's VCR memory guard (capped further by device limits).
 const VCR_LIMIT_BYTES: u64 = 384 << 20;
+/// Stricter safety ceiling for CPU-WASM VCR buffers in browser linear memory.
+const VCR_CPU_LIMIT_BYTES: u64 = 192 << 20;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BackendKind {
+    WebGpu,
+    WebGl2Compat,
+}
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct RenderConfig {
@@ -97,6 +109,8 @@ pub struct ShaderConfig {
 pub struct RenderStats {
     pub adapter_name: String,
     pub adapter_backend: String,
+    pub mode: String,
+    pub compute_backend: String,
     pub source_width: u32,
     pub source_height: u32,
     pub cropped_width: u32,
@@ -118,6 +132,9 @@ pub struct AdapterInfoSummary {
     pub backend: String,
     pub device_type: String,
     pub driver: String,
+    pub mode: String,
+    pub compute_backend: String,
+    pub fallback_reason: Option<String>,
     pub max_texture_dim: u32,
     pub max_buffer_size: u64,
     pub max_storage_buffers_per_stage: u32,
@@ -138,7 +155,25 @@ struct PreparedTextures {
     key: PreparedKey,
     cropped: wgpu::Texture,
     processed: wgpu::Texture,
+    processed_cpu: Option<Image>,
     cropped_size: (u32, u32),
+}
+
+struct CompatStageCache {
+    prepared_key: PreparedKey,
+    downscale_key: String,
+    glitch_key: String,
+    result: Image,
+    tex: wgpu::Texture,
+    active_stages: Vec<String>,
+    stage_ms: f64,
+}
+
+struct GpuCompute {
+    nearest_pipe: wgpu::ComputePipeline,
+    area_pipe: wgpu::ComputePipeline,
+    separable_pipe: wgpu::ComputePipeline,
+    glitch_gpu: GlitchGpu,
 }
 
 struct LoadedChain {
@@ -150,7 +185,13 @@ struct LoadedChain {
     params_meta: Vec<ShaderParamMeta>,
 }
 
+enum PipelineOut {
+    Gpu(wgpu::Texture),
+    CpuReady { tex: wgpu::Texture, cpu: Image },
+}
+
 pub struct WebEngine {
+    backend_kind: BackendKind,
     device: wgpu::Device,
     queue: wgpu::Queue,
     surface: wgpu::Surface<'static>,
@@ -161,18 +202,14 @@ pub struct WebEngine {
     adapter_info: AdapterInfoSummary,
     last_gpu_error: Arc<Mutex<Option<String>>>,
 
-    // Downscale compute pipelines from unmodified `downscale.wgsl`.
-    nearest_pipe: wgpu::ComputePipeline,
-    area_pipe: wgpu::ComputePipeline,
-    separable_pipe: wgpu::ComputePipeline,
+    // Present only on WebGPU backend (WebGL2 lacks compute shaders & storage buffers).
+    gpu_compute: Option<GpuCompute>,
 
     // Blit pipeline for displaying rendered output + compare split onto `<canvas>`.
     blit_pipe: wgpu::RenderPipeline,
     blit_bgl: wgpu::BindGroupLayout,
     blit_sampler: wgpu::Sampler,
 
-    // Real NTSCRT VCR + TV Receiver GPU stage + synchronous planner.
-    glitch_gpu: GlitchGpu,
     glitch_renderer: GlitchRenderer,
     digital_renderer: DigitalVideoRenderer,
 
@@ -183,6 +220,7 @@ pub struct WebEngine {
     source_id: u64,
     source: Option<Image>,
     prepared: Option<PreparedTextures>,
+    compat_cache: Option<CompatStageCache>,
     last_cpu_ms: f64,
 }
 
@@ -190,15 +228,53 @@ fn now_ms() -> f64 {
     js_sys::Date::now()
 }
 
+fn has_webgpu_api() -> bool {
+    let Some(win) = web_sys::window() else {
+        return false;
+    };
+    let nav = js_sys::Reflect::get(&win, &"navigator".into()).unwrap_or_default();
+    if nav.is_undefined() || nav.is_null() {
+        return false;
+    }
+    let gpu = js_sys::Reflect::get(&nav, &"gpu".into()).unwrap_or_default();
+    !gpu.is_undefined() && !gpu.is_null()
+}
+
+fn get_canvas(document: &Document, canvas_id: &str) -> Result<HtmlCanvasElement> {
+    document
+        .get_element_by_id(canvas_id)
+        .ok_or_else(|| anyhow!("canvas #{canvas_id} not found"))?
+        .dyn_into::<HtmlCanvasElement>()
+        .map_err(|_| anyhow!("target element #{canvas_id} is not a <canvas>"))
+}
+
+/// Swap the `<canvas>` node with a fresh attribute-identical clone so a prior
+/// WebGPU context probe can never block `getContext("webgl2")` on fallback.
+fn replace_canvas(document: &Document, canvas_id: &str) -> Result<HtmlCanvasElement> {
+    let old = get_canvas(document, canvas_id)?;
+    let cloned = old
+        .clone_node_with_deep(false)
+        .map_err(|e| anyhow!("clone canvas failed: {e:?}"))?
+        .dyn_into::<HtmlCanvasElement>()
+        .map_err(|_| anyhow!("cloned node is not a <canvas>"))?;
+    let parent = old
+        .parent_node()
+        .ok_or_else(|| anyhow!("canvas #{canvas_id} has no parent node"))?;
+    parent
+        .replace_child(&cloned, &old)
+        .map_err(|e| anyhow!("replace canvas failed: {e:?}"))?;
+    Ok(cloned)
+}
+
 fn make_texture(
     device: &wgpu::Device,
-    (w, h): (u32, u32),
+    size: (u32, u32),
     usage: wgpu::TextureUsages,
     label: &str,
 ) -> wgpu::Texture {
     device.create_texture(&wgpu::TextureDescriptor {
         label: Some(label),
-        size: wgpu::Extent3d { width: w.max(1), height: h.max(1), depth_or_array_layers: 1 },
+        size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
@@ -208,108 +284,140 @@ fn make_texture(
     })
 }
 
-fn apply_ntsc_inplace(image: &mut Image, settings_json: &str, frame: usize) -> Result<()> {
-    let full: NtscEffectFullSettings = SettingsList::<NtscEffectFullSettings>::new()
-        .from_json(settings_json)
-        .map_err(|e| anyhow!("ntsc settings: {e}"))?;
-    let effect: NtscEffect = (&full).into();
-    let (w, h) = (image.width as usize, image.height as usize);
-    let field = effect.use_field.to_yiq_field(frame);
-    let mut yiq = vec![0f32; YiqView::buf_length_for((w, h), field)];
-    let mut view = YiqView::from_parts(&mut yiq, (w, h), field);
-    let blit = BlitInfo::from_full_frame(w, h, w * 4);
-    view.set_from_strided_buffer::<Rgbx, u8, _>(&mut image.rgba, blit, ());
-    effect.apply_effect_to_yiq(&mut view, frame, [1.0, 1.0]);
-    view.write_to_strided_buffer::<Rgbx, u8, _>(&mut image.rgba, blit, DeinterlaceMode::Bob, ());
-    Ok(())
-}
-
 fn parse_crop(cfg: Option<&CropConfig>) -> Option<Crop> {
-    let cfg = cfg?;
-    if !cfg.enabled {
+    let c = cfg?;
+    if !c.enabled {
         return None;
     }
-    let ratio = cfg.ratio.as_deref().and_then(Ratio::from_label).unwrap_or(Ratio::new(4, 3));
-    let mut c = Crop::new(ratio);
-    c.x = cfg.x.unwrap_or(0.5).clamp(0.0, 1.0);
-    c.y = cfg.y.unwrap_or(0.5).clamp(0.0, 1.0);
-    c.scale = cfg.scale.unwrap_or(1.0).clamp(1.0, 8.0);
-    Some(c)
+    let ratio = c.ratio.as_deref().and_then(Ratio::from_raw).unwrap_or(Ratio::FourThree);
+    Some(Crop {
+        ratio,
+        x: c.x.unwrap_or(0.5),
+        y: c.y.unwrap_or(0.5),
+        scale: c.scale.unwrap_or(1.0),
+    })
 }
 
-fn parse_downscale(cfg: Option<&DownscaleConfig>, source: (u32, u32), one_field: bool) -> Option<DownscaleSpec> {
-    let cfg = cfg?;
-    if !cfg.enabled {
+fn parse_digital(cfg: Option<&DigitalConfig>, version: i64) -> Option<DigitalSettings> {
+    let d = cfg?;
+    if !d.enabled {
         return None;
     }
-    let width = cfg.width.unwrap_or(320);
-    let method = cfg
+    let mut settings = DigitalSettings::starting();
+    if let Some(vals) = &d.values {
+        for (k, v) in vals {
+            if v.is_finite() {
+                settings.values.insert(k.clone(), *v);
+            }
+        }
+    }
+    settings.settle(version);
+    Some(settings)
+}
+
+fn parse_downscale(
+    cfg: Option<&DownscaleConfig>,
+    cropped_size: (u32, u32),
+    one_field: bool,
+) -> Option<DownscaleSpec> {
+    let d = cfg?;
+    if !d.enabled {
+        return None;
+    }
+    let width = d.width.unwrap_or(320);
+    let method = d
         .method
         .as_deref()
         .and_then(DownscaleMethod::from_raw)
         .unwrap_or(DownscaleMethod::Area);
-    let spec = DownscaleSpec::for_width(width, source, method);
-    Some(if one_field { spec.one_field() } else { spec })
-}
-
-fn parse_digital(cfg: Option<&DigitalConfig>, version: i64) -> Option<DigitalSettings> {
-    let cfg = cfg?;
-    if !cfg.enabled {
-        return None;
+    let mut spec = DownscaleSpec::for_width(width, cropped_size, method);
+    if one_field {
+        spec.line_height = 2;
+        spec.height = (spec.height / 2).max(16);
     }
-    let raw = cfg.values.clone().unwrap_or_default();
-    let migrated = DigitalSettings::migrated(&raw, version);
-    Some(DigitalSettings::new(migrated))
+    Some(spec)
 }
 
 fn parse_glitch(cfg: Option<&GlitchConfig>, version: i64) -> Option<(GlitchSettings, f64)> {
-    let cfg = cfg?;
-    if !cfg.enabled {
+    let g = cfg?;
+    if !g.enabled {
         return None;
     }
-    let raw = cfg.values.clone().unwrap_or_default();
-    let upgraded = GlitchSettings::upgraded(&raw, version);
-    let migrated = GlitchSettings::migrated(&upgraded);
-    let s = GlitchSettings::from_values(migrated.iter().map(|(k, v)| (k, *v)));
-    Some((s, cfg.time.unwrap_or(0.0)))
+    let mut settings = GlitchSettings::default();
+    if let Some(vals) = &g.values {
+        for (k, v) in vals {
+            if v.is_finite() {
+                settings.values.insert(k.clone(), *v);
+            }
+        }
+    }
+    settings.settle(version);
+    let time = g.time.unwrap_or(0.0).max(0.0);
+    Some((settings, time))
 }
 
-fn extract_pack_params(pack: &ShaderPresetPack, shader_id: &str) -> (HashMap<String, f32>, Vec<ShaderParamMeta>) {
-    // Collect unique parameter declarations in pass order, matching RuntimeParameters::new.
-    let mut order: Vec<String> = Vec::new();
+/// Apply `ntsc-rs` directly onto an RGBA8 buffer in place using NTSCRT's exact
+/// `BlitInfo` / `YiqView` / `NtscEffect` API.
+fn apply_ntsc_inplace(image: &mut Image, json: &str, frame: usize) -> Result<()> {
+    let full: NtscEffectFullSettings = SettingsList::<NtscEffectFullSettings>::default()
+        .from_json(json)
+        .map_err(|e| anyhow!("invalid ntsc-rs settings JSON: {e}"))?;
+    let effect: NtscEffect = full.into();
+    let (w, h) = (image.width as usize, image.height as usize);
+    let row_bytes = w * 4;
+    let blit = BlitInfo {
+        rect: ntsc_rs::yiq_fielding::Rect::new(0, 0, h, w),
+        destination: (0, 0),
+        row_bytes,
+        other_buffer_height: h,
+        alpha_premultiplied: false,
+    };
+    let mut yiq = vec![0.0_f32; YiqView::buf_length_for((w, h), effect.use_field)];
+    let mut view = YiqView::from_parts(&mut yiq, (w, h), effect.use_field);
+    view.set_from_strided_buffer::<Rgbx, u8, _>(&image.rgba, blit, ());
+    effect.apply_effect_to_yiq(&mut view, frame, [1.0, 1.0]);
+    view.write_to_strided_buffer::<Rgbx, u8, _>(
+        &mut image.rgba,
+        blit,
+        DeinterlaceMode::Bob,
+        (),
+    );
+    Ok(())
+}
+
+/// Extract runtime shader parameter metadata + NTSCRT's exact default values
+/// (matching `port/engine/src/lib.rs::load_shader_pack`).
+fn extract_pack_params(pack: &ShaderPresetPack, id: &str) -> (HashMap<String, f32>, Vec<ShaderParamMeta>) {
     let mut by_name: HashMap<String, ShaderParamMeta> = HashMap::new();
+    let mut order: Vec<String> = Vec::new();
     for pass in &pack.passes {
-        let mut names: Vec<_> = pass.data.parameters.keys().collect();
-        names.sort_by(|a, b| a.as_str().cmp(b.as_str()));
-        for name in names {
-            let p = &pass.data.parameters[name];
-            let key = name.as_str().to_string();
-            if !by_name.contains_key(&key) {
-                order.push(key.clone());
+        for p in &pass.data.parameters {
+            let name = p.name.to_string();
+            if !by_name.contains_key(&name) {
+                order.push(name.clone());
                 by_name.insert(
-                    key.clone(),
+                    name.clone(),
                     ShaderParamMeta {
-                        name: key,
+                        name,
                         description: p.description.clone(),
                         initial: p.initial,
-                        minimum: p.minimum,
-                        maximum: p.maximum,
+                        min: p.minimum,
+                        max: p.maximum,
                         step: p.step,
                     },
                 );
             }
         }
     }
-    // slangp preset overrides take precedence.
-    for meta in &pack.parameters {
-        if let Some(entry) = by_name.get_mut(meta.name.as_str()) {
-            entry.initial = meta.value;
+    for param in &pack.parameters {
+        let name = param.name.to_string();
+        if let Some(m) = by_name.get_mut(&name) {
+            m.initial = param.value;
         }
     }
-    // NTSCRT's own house defaults (glow_gauss / glow_lanczos).
-    for (k, v) in app_shader_defaults(shader_id) {
-        if let Some(entry) = by_name.get_mut(&k) {
-            entry.initial = v;
+    for (k, v) in app_shader_defaults(id) {
+        if let Some(m) = by_name.get_mut(k) {
+            m.initial = v;
         }
     }
     let defaults: HashMap<String, f32> = by_name.iter().map(|(k, v)| (k.clone(), v.initial)).collect();
@@ -317,33 +425,37 @@ fn extract_pack_params(pack: &ShaderPresetPack, shader_id: &str) -> (HashMap<Str
     (defaults, list)
 }
 
-impl WebEngine {
-    pub async fn init(canvas: HtmlCanvasElement) -> Result<Self> {
-        let width = canvas.width().max(1);
-        let height = canvas.height().max(1);
+async fn try_init_webgpu(
+    document: &Document,
+    canvas_id: &str,
+) -> std::result::Result<(wgpu::Surface<'static>, wgpu::Adapter, (u32, u32), &'static str, Option<String>), String> {
+    if !has_webgpu_api() {
+        return Err("navigator.gpu is unavailable in this browser".into());
+    }
+    let canvas = get_canvas(document, canvas_id).map_err(|e| format!("{e:#}"))?;
+    let width = canvas.width().max(1);
+    let height = canvas.height().max(1);
 
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::BROWSER_WEBGPU,
-            ..wgpu::InstanceDescriptor::new_without_display_handle()
-        });
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+        backends: wgpu::Backends::BROWSER_WEBGPU,
+        ..wgpu::InstanceDescriptor::new_without_display_handle()
+    });
+    let surface = instance
+        .create_surface(wgpu::SurfaceTarget::Canvas(canvas))
+        .map_err(|e| format!("create_surface(WebGPU): {e:?}"))?;
 
-        let surface = instance
-            .create_surface(wgpu::SurfaceTarget::Canvas(canvas))
-            .map_err(|e| anyhow!("create_surface: {e:?}"))?;
-
-        // Try a hardware GPU first; if none is exposed (e.g. Windows Microsoft Basic
-        // Render Driver / D3D12 WARP), retry requesting a software fallback adapter.
-        let adapter = match instance
-            .request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::HighPerformance,
-                compatible_surface: Some(&surface),
-                force_fallback_adapter: false,
-                apply_limit_buckets: false,
-            })
-            .await
-        {
-            Ok(a) => a,
-            Err(first_err) => instance
+    match instance
+        .request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            compatible_surface: Some(&surface),
+            force_fallback_adapter: false,
+            apply_limit_buckets: false,
+        })
+        .await
+    {
+        Ok(adapter) => Ok((surface, adapter, (width, height), "webgpu", None)),
+        Err(first_err) => {
+            let adapter = instance
                 .request_adapter(&wgpu::RequestAdapterOptions {
                     power_preference: wgpu::PowerPreference::LowPower,
                     compatible_surface: Some(&surface),
@@ -352,27 +464,110 @@ impl WebEngine {
                 })
                 .await
                 .map_err(|fallback_err| {
-                    anyhow!(
-                        "No WebGPU adapter available (hardware: {first_err:?}; software fallback: {fallback_err:?}). On Windows with Microsoft Basic Render Driver (no hardware GPU), enable BOTH #ignore-gpu-blocklist and #enable-unsafe-webgpu in chrome://flags or edge://flags and relaunch, or open this page on a device with a WebGPU-capable GPU."
+                    format!("hardware WebGPU: {first_err:?}; software fallback: {fallback_err:?}")
+                })?;
+            Ok((
+                surface,
+                adapter,
+                (width, height),
+                "webgpu-software",
+                Some(format!("Hardware WebGPU unavailable ({first_err:?}); using software WebGPU.")),
+            ))
+        }
+    }
+}
+
+async fn init_webgl2(
+    document: &Document,
+    canvas_id: &str,
+    replace: bool,
+) -> Result<(wgpu::Surface<'static>, wgpu::Adapter, (u32, u32))> {
+    let canvas = if replace {
+        replace_canvas(document, canvas_id)?
+    } else {
+        get_canvas(document, canvas_id)?
+    };
+    let width = canvas.width().max(1);
+    let height = canvas.height().max(1);
+
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+        backends: wgpu::Backends::GL,
+        ..wgpu::InstanceDescriptor::new_without_display_handle()
+    });
+    let surface = instance
+        .create_surface(wgpu::SurfaceTarget::Canvas(canvas))
+        .map_err(|e| anyhow!("create_surface(WebGL2): {e:?}"))?;
+    let adapter = instance
+        .request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::LowPower,
+            compatible_surface: Some(&surface),
+            force_fallback_adapter: false,
+            apply_limit_buckets: false,
+        })
+        .await
+        .map_err(|e| anyhow!("WebGL2 adapter unavailable: {e:?}"))?;
+    Ok((surface, adapter, (width, height)))
+}
+
+impl WebEngine {
+    pub async fn init(canvas_id: &str) -> Result<Self> {
+        let window = web_sys::window().ok_or_else(|| anyhow!("no browser window"))?;
+        let document = window.document().ok_or_else(|| anyhow!("no document"))?;
+
+        let (backend_kind, surface, adapter, (width, height), mode, fallback_reason) =
+            match try_init_webgpu(&document, canvas_id).await {
+                Ok((surface, adapter, size, mode, reason)) => {
+                    (BackendKind::WebGpu, surface, adapter, size, mode, reason)
+                }
+                Err(webgpu_err) => {
+                    web_sys::console::warn_1(&wasm_bindgen::JsValue::from_str(&format!(
+                        "[ntscrt-web] WebGPU unavailable ({webgpu_err}); falling back to WebGL2 + CPU WASM."
+                    )));
+                    let (surface, adapter, size) =
+                        init_webgl2(&document, canvas_id, has_webgpu_api())
+                            .await
+                            .map_err(|gl_err| {
+                                anyhow!(
+                                    "Neither WebGPU nor WebGL2 could start (WebGPU: {webgpu_err}; WebGL2: {gl_err:#})."
+                                )
+                            })?;
+                    (
+                        BackendKind::WebGl2Compat,
+                        surface,
+                        adapter,
+                        size,
+                        "webgl2-compat",
+                        Some(format!(
+                            "WebGPU unavailable ({webgpu_err}). Running real NTSCRT in WebGL2 + CPU compatibility mode (no browser flags needed)."
+                        )),
                     )
-                })?,
-        };
+                }
+            };
 
         let al = adapter.limits();
-        let mut limits = wgpu::Limits::default().using_resolution(al.clone());
-        limits.max_inter_stage_shader_variables = al.max_inter_stage_shader_variables;
-        limits.max_storage_buffers_per_shader_stage = al.max_storage_buffers_per_shader_stage;
-        limits.max_storage_textures_per_shader_stage = al.max_storage_textures_per_shader_stage;
-        limits.max_buffer_size = al.max_buffer_size;
-        limits.max_storage_buffer_binding_size = al.max_storage_buffer_binding_size;
-
-        if limits.max_storage_buffers_per_shader_stage < 5 || limits.max_storage_textures_per_shader_stage < 1 {
-            return Err(anyhow!(
-                "WebGPU device limits are too low for NTSCRT's VCR/Glitch compute shaders (storage buffers: {}, storage textures: {})",
-                limits.max_storage_buffers_per_shader_stage,
-                limits.max_storage_textures_per_shader_stage
-            ));
-        }
+        let limits = match backend_kind {
+            BackendKind::WebGpu => {
+                let mut l = wgpu::Limits::default().using_resolution(al.clone());
+                l.max_inter_stage_shader_variables = al.max_inter_stage_shader_variables;
+                l.max_storage_buffers_per_shader_stage = al.max_storage_buffers_per_shader_stage;
+                l.max_storage_textures_per_shader_stage = al.max_storage_textures_per_shader_stage;
+                l.max_buffer_size = al.max_buffer_size;
+                l.max_storage_buffer_binding_size = al.max_storage_buffer_binding_size;
+                if l.max_storage_buffers_per_shader_stage < 5 || l.max_storage_textures_per_shader_stage < 1 {
+                    return Err(anyhow!(
+                        "WebGPU device limits are too low for NTSCRT's VCR/Glitch compute shaders (storage buffers: {}, storage textures: {})",
+                        l.max_storage_buffers_per_shader_stage,
+                        l.max_storage_textures_per_shader_stage
+                    ));
+                }
+                l
+            }
+            BackendKind::WebGl2Compat => {
+                let mut l = wgpu::Limits::downlevel_webgl2_defaults().using_resolution(al.clone());
+                l.max_inter_stage_shader_variables = al.max_inter_stage_shader_variables;
+                l
+            }
+        };
 
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
@@ -389,9 +584,10 @@ impl WebEngine {
         let last_gpu_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         {
             let err_slot = last_gpu_error.clone();
+            let tag = if backend_kind == BackendKind::WebGpu { "ntscrt-webgpu" } else { "ntscrt-webgl2" };
             device.on_uncaptured_error(Arc::new(move |err: wgpu::Error| {
                 let msg = format!("{err}");
-                web_sys::console::error_1(&wasm_bindgen::JsValue::from_str(&format!("[ntscrt-webgpu] {msg}")));
+                web_sys::console::error_1(&wasm_bindgen::JsValue::from_str(&format!("[{tag}] {msg}")));
                 if let Ok(mut guard) = err_slot.lock() {
                     *guard = Some(msg);
                 }
@@ -399,15 +595,15 @@ impl WebEngine {
         }
 
         let caps = surface.get_capabilities(&adapter);
-        // Prefer non-sRGB formats to match NTSCRT's Rgba8Unorm output (no double-gamma).
         let surface_format = caps
             .formats
             .iter()
             .copied()
             .find(|f| !f.is_srgb())
-            .unwrap_or(caps.formats[0]);
+            .or_else(|| caps.formats.first().copied())
+            .ok_or_else(|| anyhow!("surface reports no supported color formats"))?;
         let surface_linearize = surface_format.is_srgb();
-        let surface_alpha_mode = caps.alpha_modes[0];
+        let surface_alpha_mode = caps.alpha_modes.first().copied().unwrap_or(wgpu::CompositeAlphaMode::Auto);
 
         surface.configure(
             &device,
@@ -424,25 +620,33 @@ impl WebEngine {
             },
         );
 
-        let downscale_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("ntscrt downscale"),
-            source: wgpu::ShaderSource::Wgsl(DOWNSCALE_WGSL.into()),
-        });
-        let mk_pipe = |entry: &str| {
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some(entry),
-                layout: None,
-                module: &downscale_mod,
-                entry_point: Some(entry),
-                compilation_options: Default::default(),
-                cache: None,
-            })
+        let gpu_compute = match backend_kind {
+            BackendKind::WebGpu => {
+                let downscale_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("ntscrt downscale"),
+                    source: wgpu::ShaderSource::Wgsl(DOWNSCALE_WGSL.into()),
+                });
+                let mk_pipe = |entry: &str| {
+                    device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                        label: Some(entry),
+                        layout: None,
+                        module: &downscale_mod,
+                        entry_point: Some(entry),
+                        compilation_options: Default::default(),
+                        cache: None,
+                    })
+                };
+                Some(GpuCompute {
+                    nearest_pipe: mk_pipe("downscale_nearest"),
+                    area_pipe: mk_pipe("downscale_area"),
+                    separable_pipe: mk_pipe("downscale_separable"),
+                    glitch_gpu: GlitchGpu::new(&device),
+                })
+            }
+            BackendKind::WebGl2Compat => None,
         };
-        let nearest_pipe = mk_pipe("downscale_nearest");
-        let area_pipe = mk_pipe("downscale_area");
-        let separable_pipe = mk_pipe("downscale_separable");
 
-        // Fullscreen blit pipeline.
+        // Fullscreen blit pipeline (vertex + fragment only, works on both WebGPU and WebGL2).
         let blit_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("ntscrt blit"),
             source: wgpu::ShaderSource::Wgsl(BLIT_WGSL.into()),
@@ -522,14 +726,28 @@ impl WebEngine {
             ..Default::default()
         });
 
-        let glitch_gpu = GlitchGpu::new(&device);
         let raw_info = adapter.get_info();
         let dev_limits = device.limits();
+        let compute_backend = match backend_kind {
+            BackendKind::WebGpu => "gpu-wgsl",
+            BackendKind::WebGl2Compat => "cpu-wasm",
+        };
         let adapter_info = AdapterInfoSummary {
-            name: if raw_info.name.is_empty() { "WebGPU Adapter".into() } else { raw_info.name },
+            name: if raw_info.name.is_empty() {
+                if backend_kind == BackendKind::WebGl2Compat {
+                    "WebGL2 Adapter".into()
+                } else {
+                    "WebGPU Adapter".into()
+                }
+            } else {
+                raw_info.name
+            },
             backend: format!("{:?}", raw_info.backend),
             device_type: format!("{:?}", raw_info.device_type),
             driver: raw_info.driver,
+            mode: mode.into(),
+            compute_backend: compute_backend.into(),
+            fallback_reason,
             max_texture_dim: dev_limits.max_texture_dimension_2d,
             max_buffer_size: dev_limits.max_buffer_size,
             max_storage_buffers_per_stage: dev_limits.max_storage_buffers_per_shader_stage,
@@ -538,6 +756,7 @@ impl WebEngine {
         };
 
         Ok(Self {
+            backend_kind,
             device,
             queue,
             surface,
@@ -547,19 +766,17 @@ impl WebEngine {
             surface_size: (width, height),
             adapter_info,
             last_gpu_error,
-            nearest_pipe,
-            area_pipe,
-            separable_pipe,
+            gpu_compute,
             blit_pipe,
             blit_bgl,
             blit_sampler,
-            glitch_gpu,
             glitch_renderer: GlitchRenderer::default(),
             digital_renderer: DigitalVideoRenderer::new(),
             chain: None,
             source_id: 0,
             source: None,
             prepared: None,
+            compat_cache: None,
             last_cpu_ms: 0.0,
         })
     }
@@ -604,6 +821,7 @@ impl WebEngine {
         self.source_id = self.source_id.wrapping_add(1);
         self.source = Some(Image::new(width, height, rgba));
         self.prepared = None;
+        self.compat_cache = None;
         Ok(())
     }
 
@@ -626,10 +844,15 @@ impl WebEngine {
                 adapter_info: None,
             }),
         )
-        .map_err(|e| anyhow!("load CRT shader '{id}': {e}"))?;
+        .map_err(|e| {
+            if self.backend_kind == BackendKind::WebGl2Compat {
+                anyhow!("CRT shader '{id}' failed to compile on WebGL2 ({e}). Try a lighter shader (CRT Sim, CRT Easymode, CRT Aperture, CRT Hyllian) or turn CRT off.")
+            } else {
+                anyhow!("load CRT shader '{id}': {e}")
+            }
+        })?;
         self.queue.submit([cmd.finish()]);
 
-        // Apply baseline defaults immediately (preset overrides + app_shader_defaults).
         chain.parameters().update_parameters(|map| {
             for (k, v) in &defaults {
                 map.insert(k.as_str().into(), *v);
@@ -710,9 +933,10 @@ impl WebEngine {
         pass.dispatch_workgroups(grid.0.div_ceil(8), grid.1.div_ceil(8), 1);
     }
 
-    fn run_downscale(
+    fn run_downscale_gpu(
         &self,
         enc: &mut wgpu::CommandEncoder,
+        gc: &GpuCompute,
         src: &wgpu::Texture,
         spec: DownscaleSpec,
     ) -> wgpu::Texture {
@@ -721,12 +945,19 @@ impl WebEngine {
             | wgpu::TextureUsages::COPY_SRC;
         let dst = make_texture(&self.device, (spec.width, spec.height), usage, "downscaled");
         let (sw, sh) = (src.width(), src.height());
-        match spec.method.separable() {
+        let sep = match spec.method {
+            DownscaleMethod::NearestAA => Some(0),
+            DownscaleMethod::Bilinear => Some(1),
+            DownscaleMethod::Bicubic => Some(2),
+            DownscaleMethod::Lanczos => Some(3),
+            DownscaleMethod::Nearest | DownscaleMethod::Area => None,
+        };
+        match sep {
             None => {
                 let pipe = if spec.method == DownscaleMethod::Nearest {
-                    &self.nearest_pipe
+                    &gc.nearest_pipe
                 } else {
-                    &self.area_pipe
+                    &gc.area_pipe
                 };
                 self.dispatch_downscale(
                     enc,
@@ -741,7 +972,7 @@ impl WebEngine {
                 let mid = make_texture(&self.device, (spec.width, sh), usage, "downscale mid");
                 self.dispatch_downscale(
                     enc,
-                    &self.separable_pipe,
+                    &gc.separable_pipe,
                     src,
                     &mid,
                     &[sw, sh, spec.width, spec.height, kind, 0, 0, 0],
@@ -749,7 +980,7 @@ impl WebEngine {
                 );
                 self.dispatch_downscale(
                     enc,
-                    &self.separable_pipe,
+                    &gc.separable_pipe,
                     &mid,
                     &dst,
                     &[sw, sh, spec.width, spec.height, kind, 1, 0, 0],
@@ -760,18 +991,19 @@ impl WebEngine {
         dst
     }
 
-    /// Encode the complete Stage 1 pipeline into `enc` and return:
-    /// (rendered_output_tex, cropped_original_tex, stats).
+    /// Execute the complete Stage 1 pipeline into `enc` and return:
+    /// (rendered_output_tex_or_cpu, cropped_original_tex, stats).
     fn encode_pipeline(
         &mut self,
         enc: &mut wgpu::CommandEncoder,
         cfg: &RenderConfig,
-    ) -> Result<(wgpu::Texture, wgpu::Texture, RenderStats)> {
+    ) -> Result<(PipelineOut, wgpu::Texture, RenderStats)> {
         let src_ref = self.source.as_ref().context("no source image loaded")?;
         let (source_width, source_height) = (src_ref.width, src_ref.height);
         let version = cfg.version.unwrap_or(4);
         let frame = cfg.frame.unwrap_or(0);
         let max_dim = self.device.limits().max_texture_dimension_2d.min(4096);
+        let is_compat = self.backend_kind == BackendKind::WebGl2Compat;
 
         let crop = parse_crop(cfg.crop.as_ref());
         let crop_key = format!("{crop:?}");
@@ -825,7 +1057,6 @@ impl WebEngine {
             let cropped_size = (cropped_img.width, cropped_img.height);
             let mut processed_img = cropped_img.clone();
 
-            // Compute Downscale spec only for Digital capture_size matching NTSCRT.
             let downscale_for_cap = parse_downscale(cfg.downscale.as_ref(), cropped_size, one_field);
             if let Some(ref d_settings) = digital {
                 let cap = match downscale_for_cap {
@@ -862,70 +1093,140 @@ impl WebEngine {
             let processed_tex = self.upload_rgba(&processed_img, tex_usage, "cpu processed");
             self.last_cpu_ms = now_ms() - t0;
             self.prepared = Some(PreparedTextures {
-                key,
+                key: key.clone(),
                 cropped: cropped_tex,
                 processed: processed_tex,
+                processed_cpu: if is_compat { Some(processed_img) } else { None },
                 cropped_size,
             });
+            self.compat_cache = None;
         }
 
-        let prep = self.prepared.as_ref().expect("prepared");
-        let cropped_size = prep.cropped_size;
-        let cropped_tex = prep.cropped.clone();
-        let mut chain_input = prep.processed.clone();
+        let (cropped_size, cropped_tex, processed_tex, processed_cpu) = {
+            let prep = self.prepared.as_ref().expect("prepared");
+            (
+                prep.cropped_size,
+                prep.cropped.clone(),
+                prep.processed.clone(),
+                if is_compat { prep.processed_cpu.clone() } else { None },
+            )
+        };
+        let downscale_spec = parse_downscale(cfg.downscale.as_ref(), cropped_size, one_field);
+        let glitch_parsed = parse_glitch(cfg.glitch.as_ref(), version);
 
-        // Downscale stage (unmodified `downscale.wgsl`).
-        if let Some(spec) = parse_downscale(cfg.downscale.as_ref(), cropped_size, one_field) {
-            active_stages.push("Downscale".into());
-            chain_input = self.run_downscale(enc, &chain_input, spec);
-        }
+        // Downscale + VCR + Glitch / TV Receiver stage:
+        // GPU WGSL compute on WebGPU; exact 1:1 CPU WASM ports on WebGL2 compat mode.
+        let mut total_cpu_ms = self.last_cpu_ms;
+        let (chain_input_tex, chain_input_cpu): (wgpu::Texture, Option<Image>) = if is_compat {
+            let ds_key = format!("{downscale_spec:?}");
+            let gl_key = glitch_parsed
+                .as_ref()
+                .map(|(s, t)| format!("{t}|{version}|{}", serde_json::to_string(&s.values).unwrap_or_default()))
+                .unwrap_or_default();
 
-        // VCR + Glitch / TV Receiver stage (real `vcr.wgsl` + `glitch.wgsl`).
-        if let Some((glitch_settings, time)) = parse_glitch(cfg.glitch.as_ref(), version) {
-            let (w, h) = (chain_input.width(), chain_input.height());
-            if glitch_settings.vcr() {
-                let generations = glitch_settings.get("tape_generation").round().clamp(0.0, 3.0) as u64;
-                let needs = vcr::stage_bytes(w as u64, h as u64, generations);
-                let one = vcr::largest_buffer(h as u64);
-                let lim = self.device.limits();
-                let limit_bytes = VCR_LIMIT_BYTES.min(lim.max_buffer_size);
-                if needs > limit_bytes
-                    || one > lim.max_buffer_size
-                    || one > lim.max_storage_buffer_binding_size as u64
-                {
-                    return Err(anyhow!(
-                        "VCR needs ~{} MB at {w}x{h} (exceeds this browser GPU's limit). Enable a smaller Downscale width (e.g. 320-640 px), reduce Tape generation, or turn VCR off.",
-                        (needs >> 20).max(1)
-                    ));
+            let cache_hit = self.compat_cache.as_ref().is_some_and(|c| {
+                c.prepared_key == key && c.downscale_key == ds_key && c.glitch_key == gl_key
+            });
+            if !cache_hit {
+                let t1 = now_ms();
+                let mut img = processed_cpu.context("compat CPU image missing")?;
+                let mut stages = Vec::new();
+                if let Some(spec) = downscale_spec {
+                    stages.push("Downscale".into());
+                    img = cpu_compute::downscale(&img, spec);
                 }
-                active_stages.push("VCR".into());
+                if let Some((glitch_settings, time)) = glitch_parsed {
+                    let (w, h) = (img.width, img.height);
+                    if glitch_settings.vcr() {
+                        let generations = glitch_settings.get("tape_generation").round().clamp(0.0, 3.0) as u64;
+                        let needs = vcr::stage_bytes(w as u64, h as u64, generations);
+                        if needs > VCR_CPU_LIMIT_BYTES {
+                            return Err(anyhow!(
+                                "VCR needs ~{} MB in CPU compatibility mode at {w}x{h} (limit {} MB). Enable a smaller Downscale width (e.g. 256-480 px), reduce Tape generation, or turn VCR off.",
+                                (needs >> 20).max(1),
+                                VCR_CPU_LIMIT_BYTES >> 20
+                            ));
+                        }
+                        stages.push("VCR".into());
+                    }
+                    stages.push("Glitch / TV".into());
+                    self.glitch_renderer.background = false;
+                    let plan = self.glitch_renderer.plan(
+                        Raster::new(w as usize, h as usize),
+                        &GlitchFrame { settings: glitch_settings, time, history: None },
+                    );
+                    img = cpu_compute::run_glitch(&img, &plan);
+                }
+                let tex_usage = wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::COPY_DST
+                    | wgpu::TextureUsages::COPY_SRC;
+                let tex = self.upload_rgba(&img, tex_usage, "compat stage out");
+                let stage_ms = now_ms() - t1;
+                self.compat_cache = Some(CompatStageCache {
+                    prepared_key: key,
+                    downscale_key: ds_key,
+                    glitch_key: gl_key,
+                    result: img,
+                    tex,
+                    active_stages: stages,
+                    stage_ms,
+                });
             }
-            active_stages.push("Glitch / TV".into());
-            // Keep synchronous on wasm32 (no std::thread::spawn).
-            self.glitch_renderer.background = false;
-            let plan = self.glitch_renderer.plan(
-                Raster::new(w as usize, h as usize),
-                &GlitchFrame { settings: glitch_settings, time, history: None },
-            );
-            let out = make_texture(
-                &self.device,
-                (w, h),
-                wgpu::TextureUsages::STORAGE_BINDING
-                    | wgpu::TextureUsages::TEXTURE_BINDING
-                    | wgpu::TextureUsages::COPY_SRC,
-                "glitch out",
-            );
-            self.glitch_gpu.encode(&self.device, &self.queue, enc, &chain_input, &out, &plan);
-            chain_input = out;
-        }
+            let cached = self.compat_cache.as_ref().expect("compat cache");
+            active_stages.extend(cached.active_stages.iter().cloned());
+            total_cpu_ms += cached.stage_ms;
+            (cached.tex.clone(), Some(cached.result.clone()))
+        } else {
+            let mut chain_input = processed_tex;
+            let gc = self.gpu_compute.as_ref().expect("webgpu compute");
+            if let Some(spec) = downscale_spec {
+                active_stages.push("Downscale".into());
+                chain_input = self.run_downscale_gpu(enc, gc, &chain_input, spec);
+            }
+            if let Some((glitch_settings, time)) = glitch_parsed {
+                let (w, h) = (chain_input.width(), chain_input.height());
+                if glitch_settings.vcr() {
+                    let generations = glitch_settings.get("tape_generation").round().clamp(0.0, 3.0) as u64;
+                    let needs = vcr::stage_bytes(w as u64, h as u64, generations);
+                    let one = vcr::largest_buffer(h as u64);
+                    let lim = self.device.limits();
+                    let limit_bytes = VCR_LIMIT_BYTES.min(lim.max_buffer_size);
+                    if needs > limit_bytes
+                        || one > lim.max_buffer_size
+                        || one > lim.max_storage_buffer_binding_size as u64
+                    {
+                        return Err(anyhow!(
+                            "VCR needs ~{} MB at {w}x{h} (exceeds this browser GPU's limit). Enable a smaller Downscale width (e.g. 320-640 px), reduce Tape generation, or turn VCR off.",
+                            (needs >> 20).max(1)
+                        ));
+                    }
+                    active_stages.push("VCR".into());
+                }
+                active_stages.push("Glitch / TV".into());
+                self.glitch_renderer.background = false;
+                let plan = self.glitch_renderer.plan(
+                    Raster::new(w as usize, h as usize),
+                    &GlitchFrame { settings: glitch_settings, time, history: None },
+                );
+                let out = make_texture(
+                    &self.device,
+                    (w, h),
+                    wgpu::TextureUsages::STORAGE_BINDING
+                        | wgpu::TextureUsages::TEXTURE_BINDING
+                        | wgpu::TextureUsages::COPY_SRC,
+                    "glitch out",
+                );
+                gc.glitch_gpu.encode(&self.device, &self.queue, enc, &chain_input, &out, &plan);
+                chain_input = out;
+            }
+            (chain_input, None)
+        };
 
-        // CRT Shader stage (`librashader-runtime-wgpu` WGPU/WGSL).
-        let input_size = (chain_input.width(), chain_input.height());
+        // CRT Shader stage (`librashader-runtime-wgpu` WGPU/WGSL — runs on both WebGPU and WebGL2!).
+        let input_size = (chain_input_tex.width(), chain_input_tex.height());
         let want_shader = cfg.shader.as_ref().filter(|s| s.enabled && s.preset.is_some());
-        let (rendered, render_multiple) = if let Some(scfg) = want_shader {
+        let (out_val, render_size, render_multiple) = if let Some(scfg) = want_shader {
             let requested_id = scfg.preset.as_deref().unwrap_or("royale");
-            // Validate shader readiness first so we can safely borrow `self` for downscaling
-            // before taking `&mut self.chain`.
             match self.chain.as_ref() {
                 None => return Err(anyhow!("CRT shader '{requested_id}' is not loaded yet")),
                 Some(loaded) if loaded.id != requested_id => {
@@ -937,33 +1238,39 @@ impl WebEngine {
                 Some(_) => {}
             }
 
-            // Match NTSCRT's exact `shader_input` + even `render_multiple` rules,
-            // capped safely to the browser GPU's `max_texture_dimension_2d`.
             let safe_in = preview::shader_input_within(input_size, max_dim);
             let shader_in = if safe_in != input_size {
-                let down = make_texture(
-                    &self.device,
-                    safe_in,
-                    wgpu::TextureUsages::STORAGE_BINDING
-                        | wgpu::TextureUsages::TEXTURE_BINDING
-                        | wgpu::TextureUsages::COPY_SRC,
-                    "shader input",
-                );
-                self.dispatch_downscale(
-                    enc,
-                    &self.area_pipe,
-                    &chain_input,
-                    &down,
-                    &[input_size.0, input_size.1, safe_in.0, safe_in.1],
-                    safe_in,
-                );
-                down
+                if let Some(ref cpu_img) = chain_input_cpu {
+                    let scaled = cpu_compute::downscale_area(cpu_img, safe_in.0, safe_in.1);
+                    let usage = wgpu::TextureUsages::TEXTURE_BINDING
+                        | wgpu::TextureUsages::COPY_DST
+                        | wgpu::TextureUsages::COPY_SRC;
+                    self.upload_rgba(&scaled, usage, "shader input cpu")
+                } else {
+                    let gc = self.gpu_compute.as_ref().expect("webgpu compute");
+                    let down = make_texture(
+                        &self.device,
+                        safe_in,
+                        wgpu::TextureUsages::STORAGE_BINDING
+                            | wgpu::TextureUsages::TEXTURE_BINDING
+                            | wgpu::TextureUsages::COPY_SRC,
+                        "shader input",
+                    );
+                    self.dispatch_downscale(
+                        enc,
+                        &gc.area_pipe,
+                        &chain_input_tex,
+                        &down,
+                        &[input_size.0, input_size.1, safe_in.0, safe_in.1],
+                        safe_in,
+                    );
+                    down
+                }
             } else {
-                chain_input
+                chain_input_tex
             };
 
             let loaded = self.chain.as_mut().expect("checked loaded");
-            // Apply runtime parameters (resetting any omitted overrides to defaults).
             let mut next = loaded.defaults.clone();
             if let Some(overrides) = &scfg.params {
                 for (k, v) in overrides {
@@ -979,7 +1286,10 @@ impl WebEngine {
             });
 
             let mult = preview::render_multiple_within(safe_in, preview::MIN_RENDER_MULTIPLE, max_dim);
-            let render_size = (safe_in.0.saturating_mul(mult).min(max_dim), safe_in.1.saturating_mul(mult).min(max_dim));
+            let render_size = (
+                safe_in.0.saturating_mul(mult).min(max_dim),
+                safe_in.1.saturating_mul(mult).min(max_dim),
+            );
             let out = make_texture(
                 &self.device,
                 render_size,
@@ -1007,29 +1317,35 @@ impl WebEngine {
                 )
                 .map_err(|e| anyhow!("CRT shader render failed: {e}"))?;
             active_stages.push(format!("CRT ({})", loaded.id));
-            (out, mult)
+            (PipelineOut::Gpu(out), render_size, mult)
         } else {
-            (chain_input, 1)
+            let out_val = match chain_input_cpu {
+                Some(cpu) => PipelineOut::CpuReady { tex: chain_input_tex, cpu },
+                None => PipelineOut::Gpu(chain_input_tex),
+            };
+            (out_val, input_size, 1)
         };
 
         let stats = RenderStats {
             adapter_name: self.adapter_info.name.clone(),
             adapter_backend: self.adapter_info.backend.clone(),
+            mode: self.adapter_info.mode.clone(),
+            compute_backend: self.adapter_info.compute_backend.clone(),
             source_width,
             source_height,
             cropped_width: cropped_size.0,
             cropped_height: cropped_size.1,
             input_width: input_size.0,
             input_height: input_size.1,
-            render_width: rendered.width(),
-            render_height: rendered.height(),
+            render_width: render_size.0,
+            render_height: render_size.1,
             render_multiple,
             max_texture_dim: max_dim,
             storage_buffers_per_stage: self.adapter_info.max_storage_buffers_per_stage,
-            cpu_ms: (self.last_cpu_ms * 10.0).round() / 10.0,
+            cpu_ms: (total_cpu_ms * 10.0).round() / 10.0,
             active_stages,
         };
-        Ok((rendered, cropped_tex, stats))
+        Ok((out_val, cropped_tex, stats))
     }
 
     pub fn render_to_canvas(&mut self, cfg: &RenderConfig) -> Result<RenderStats> {
@@ -1037,7 +1353,10 @@ impl WebEngine {
         let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("ntscrt preview"),
         });
-        let (rendered, original, stats) = self.encode_pipeline(&mut enc, cfg)?;
+        let (out_val, original, stats) = self.encode_pipeline(&mut enc, cfg)?;
+        let rendered = match out_val {
+            PipelineOut::Gpu(tex) | PipelineOut::CpuReady { tex, .. } => tex,
+        };
 
         let frame = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(t)
@@ -1046,7 +1365,6 @@ impl WebEngine {
         };
         let frame_view = frame.texture.create_view(&Default::default());
 
-        // Aspect-fit scaling so neither portrait nor landscape images stretch.
         let cw = self.surface_size.0 as f32;
         let ch = self.surface_size.1 as f32;
         let iw = stats.cropped_width.max(1) as f32;
@@ -1127,35 +1445,52 @@ impl WebEngine {
         self.queue.present(frame);
 
         if let Some(err) = self.take_gpu_error() {
-            return Err(anyhow!("WebGPU error: {err}"));
+            let label = if self.backend_kind == BackendKind::WebGpu { "WebGPU" } else { "WebGL2" };
+            return Err(anyhow!("{label} error: {err}"));
         }
         Ok(stats)
     }
 
-    /// Render the exact pipeline output and asynchronously read back RGBA8 pixels
-    /// for lossless browser PNG export (`canvas.toBlob("image/png")`).
+    /// Render the exact pipeline output and return RGBA8 pixels for lossless PNG export.
     pub async fn export_rgba(&mut self, cfg: &RenderConfig, max_width: Option<u32>) -> Result<(u32, u32, Vec<u8>)> {
         self.clear_gpu_error();
         let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("ntscrt export"),
         });
-        let (rendered, _original, _stats) = self.encode_pipeline(&mut enc, cfg)?;
+        let (out_val, _original, _stats) = self.encode_pipeline(&mut enc, cfg)?;
 
+        // Fast zero-readback path in WebGL2 compat mode when CRT shader is off.
+        if let PipelineOut::CpuReady { cpu, .. } = out_val {
+            let img = match max_width.filter(|&w| w > 0 && w < cpu.width) {
+                Some(cap) => {
+                    let nh = ((cpu.height as f64 * cap as f64 / cpu.width as f64).round() as u32).max(1);
+                    cpu_compute::downscale_area(&cpu, cap, nh)
+                }
+                None => cpu,
+            };
+            return Ok((img.width, img.height, img.rgba));
+        }
+
+        let PipelineOut::Gpu(rendered) = out_val else { unreachable!() };
         let (rw, rh) = (rendered.width(), rendered.height());
-        let final_tex = if let Some(cap) = max_width.filter(|&w| w > 0 && w < rw) {
+        let (final_tex, cpu_scale_to) = if let Some(cap) = max_width.filter(|&w| w > 0 && w < rw) {
             let nh = ((rh as f64 * cap as f64 / rw as f64).round() as u32).max(1);
-            let out = make_texture(
-                &self.device,
-                (cap, nh),
-                wgpu::TextureUsages::STORAGE_BINDING
-                    | wgpu::TextureUsages::TEXTURE_BINDING
-                    | wgpu::TextureUsages::COPY_SRC,
-                "export scaled",
-            );
-            self.dispatch_downscale(&mut enc, &self.area_pipe, &rendered, &out, &[rw, rh, cap, nh], (cap, nh));
-            out
+            if let Some(ref gc) = self.gpu_compute {
+                let out = make_texture(
+                    &self.device,
+                    (cap, nh),
+                    wgpu::TextureUsages::STORAGE_BINDING
+                        | wgpu::TextureUsages::TEXTURE_BINDING
+                        | wgpu::TextureUsages::COPY_SRC,
+                    "export scaled",
+                );
+                self.dispatch_downscale(&mut enc, &gc.area_pipe, &rendered, &out, &[rw, rh, cap, nh], (cap, nh));
+                (out, None)
+            } else {
+                (rendered, Some((cap, nh)))
+            }
         } else {
-            rendered
+            (rendered, None)
         };
 
         let (w, h) = (final_tex.width(), final_tex.height());
@@ -1204,8 +1539,14 @@ impl WebEngine {
         read_buf.unmap();
 
         if let Some(err) = self.take_gpu_error() {
-            return Err(anyhow!("WebGPU error during export: {err}"));
+            return Err(anyhow!("GPU error during export: {err}"));
         }
-        Ok((w, h, rgba))
+
+        if let Some((tw, th)) = cpu_scale_to {
+            let scaled = cpu_compute::downscale_area(&Image::new(w, h, rgba), tw, th);
+            Ok((scaled.width, scaled.height, scaled.rgba))
+        } else {
+            Ok((w, h, rgba))
+        }
     }
 }

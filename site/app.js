@@ -115,7 +115,13 @@ function updatePipelineStrip(stats) {
   });
   if (stats) {
     $("stat-dims").textContent = `${stats.source_width}×${stats.source_height} → ${stats.input_width}×${stats.input_height} → ${stats.render_width}×${stats.render_height} (${stats.render_multiple}×)`;
-    $("stat-perf").textContent = `CPU ${stats.cpu_ms}ms`;
+    const modeTag =
+      stats.mode === "webgl2-compat"
+        ? "WebGL2+CPU"
+        : stats.mode === "webgpu-software"
+          ? "WebGPU SW"
+          : "WebGPU";
+    $("stat-perf").textContent = `${modeTag} · CPU ${stats.cpu_ms}ms`;
   }
 }
 
@@ -185,7 +191,18 @@ function pickInitialShader() {
   return ok[0] || null;
 }
 
-async function ensureShaderLoaded(id) {
+function pickShaderFallbackOrder(excludeId) {
+  const ok = availableShaderIds();
+  const preferred = ["easymode", "aperture", "sim", "hyllian", "lottes", "geom", "royale"];
+  const ordered = [
+    ...preferred.filter((id) => ok.includes(id)),
+    ...ok.filter((id) => !preferred.includes(id)),
+  ];
+  return ordered.filter((id) => id !== excludeId);
+}
+
+async function ensureShaderLoaded(id, opts = {}) {
+  const { allowCompatFallback = false } = opts;
   if (!id || !state.session) return false;
   if (state.session.loaded_shader_id() === id) return true;
   const entry = state.shaderManifest?.shaders?.find((s) => s.id === id);
@@ -214,6 +231,26 @@ async function ensureShaderLoaded(id) {
     return true;
   } catch (err) {
     state.loadingShader = null;
+    if (allowCompatFallback && state.adapterInfo?.mode === "webgl2-compat") {
+      for (const alt of pickShaderFallbackOrder(id)) {
+        const ok = await ensureShaderLoaded(alt, { allowCompatFallback: false });
+        if (ok) {
+          state.config.shader.preset = alt;
+          if (state.activeTab === "shader") renderInspector();
+          showNotice(
+            `WebGL2 + CPU compatibility mode active (no Chrome flags needed). Shader '${id}' exceeded WebGL2 limits, switched to '${alt}'.`,
+          );
+          return true;
+        }
+      }
+      state.config.shader.enabled = false;
+      if (state.activeTab === "shader") renderInspector();
+      showNotice(
+        `WebGL2 + CPU compatibility mode active (no Chrome flags needed). CRT shaders failed to compile on this GPU, so CRT was turned off — Crop, Digital, NTSC, Downscale, VCR, and Glitch remain 100% real NTSCRT.`,
+      );
+      scheduleRender();
+      return false;
+    }
     showError("CRT Shader Load Failed", String(err));
     return false;
   }
@@ -298,7 +335,7 @@ async function applyPreset(entry) {
     renderPresetList();
     renderInspector();
     if (base.shader.enabled && base.shader.preset) {
-      await ensureShaderLoaded(base.shader.preset);
+      await ensureShaderLoaded(base.shader.preset, { allowCompatFallback: true });
     }
     scheduleRender();
   } catch (err) {
@@ -1206,7 +1243,9 @@ function bindEvents() {
     state.activePresetMeta = null;
     renderPresetList();
     renderInspector();
-    if (state.config.shader.preset) await ensureShaderLoaded(state.config.shader.preset);
+    if (state.config.shader.preset) {
+      await ensureShaderLoaded(state.config.shader.preset, { allowCompatFallback: true });
+    }
     scheduleRender();
   });
 
@@ -1238,13 +1277,23 @@ function bindEvents() {
     grid.replaceChildren();
     const info = state.adapterInfo;
     if (info) {
+      const storageLabel =
+        info.mode === "webgl2-compat"
+          ? `${info.max_storage_buffers_per_stage} (CPU fallback active)`
+          : `${info.max_storage_buffers_per_stage} (needs ≥ 5)`;
+      const texStorageLabel =
+        info.mode === "webgl2-compat"
+          ? `${info.max_storage_textures_per_stage} (CPU fallback active)`
+          : `${info.max_storage_textures_per_stage} (needs ≥ 1)`;
       const rows = [
+        ["Mode", info.mode],
+        ["Compute Backend", info.compute_backend],
         ["Adapter", info.name],
         ["Backend", `${info.backend} (${info.device_type})`],
         ["Surface Format", info.surface_format],
         ["Max Texture", `${info.max_texture_dim} px`],
-        ["Storage Buffers/Stage", `${info.max_storage_buffers_per_stage} (needs ≥ 5)`],
-        ["Storage Textures/Stage", `${info.max_storage_textures_per_stage} (needs ≥ 1)`],
+        ["Storage Buffers/Stage", storageLabel],
+        ["Storage Textures/Stage", texStorageLabel],
         ["Shaders Packed", `${availableShaderIds().length} / ${(state.shaderManifest?.shaders || []).length}`],
         ["Presets Bundled", `${state.presetIndex.length}`],
       ];
@@ -1324,11 +1373,12 @@ async function boot() {
     console.warn("Failed loading manifests:", err);
   }
 
-  if (!navigator.gpu) {
+  const hasWebGl2 = Boolean(document.createElement("canvas").getContext("webgl2"));
+  if (!navigator.gpu && !hasWebGl2) {
     setLoading(false);
     showError(
-      "WebGPU Required",
-      "This browser does not expose WebGPU (navigator.gpu). NTSCRT Web runs the real upstream WGSL compute shaders and librashader CRT runtime — try Chrome/Edge 113+, Android Chrome on a supported GPU, or Safari 26+.",
+      "WebGPU or WebGL2 Required",
+      "This browser exposes neither WebGPU nor WebGL2. NTSCRT Web needs WebGPU (recommended) or WebGL2 + WebAssembly to run the real CRT shader pipeline.",
     );
     return;
   }
@@ -1344,10 +1394,25 @@ async function boot() {
     state.config = makeDefaultConfig(state.meta);
     state.config.shader.preset = pickInitialShader();
 
-    setLoading(true, "Initializing WebGPU pipelines (downscale, VCR, TV receiver)...");
+    setLoading(true, "Initializing graphics & NTSCRT pipelines (WebGPU or WebGL2 + CPU)...");
     state.session = await wasmMod.NtScrtSession.create("ntscrt-canvas");
     state.adapterInfo = JSON.parse(state.session.adapter_info_json());
-    if (state.adapterInfo.device_type === "Cpu") {
+
+    const badge = $("backend-badge");
+    if (badge) {
+      badge.textContent =
+        state.adapterInfo.mode === "webgl2-compat"
+          ? "WEBGL2+CPU · WASM"
+          : state.adapterInfo.mode === "webgpu-software"
+            ? "WEBGPU SW · WASM"
+            : "WEBGPU · WASM";
+    }
+
+    if (state.adapterInfo.mode === "webgl2-compat") {
+      showNotice(
+        `Compatibility mode active: WebGL2 (${state.adapterInfo.name}) + CPU WASM — 100% real NTSCRT math, no browser flags needed. Keep Downscale at 256–320 px for faster previews.`,
+      );
+    } else if (state.adapterInfo.device_type === "Cpu" || state.adapterInfo.mode === "webgpu-software") {
       showNotice(
         `Running on software WebGPU (${state.adapterInfo.name}). Output is 100% real NTSCRT, just slower on CPU — keep Downscale at 256–320 px for faster previews.`,
       );
@@ -1360,7 +1425,7 @@ async function boot() {
     const initialShader = state.config.shader.preset;
     if (initialShader) {
       setLoading(true, `Loading CRT shader pack (${initialShader})...`);
-      await ensureShaderLoaded(initialShader);
+      await ensureShaderLoaded(initialShader, { allowCompatFallback: true });
     }
 
     setLoading(false);
@@ -1374,7 +1439,7 @@ async function boot() {
       body.replaceChildren(
         el("div", {
           class: "panel-placeholder",
-          text: "WebGPU adapter failed to start, so live controls are disabled. See the error banner above for Windows/browser setup notes.",
+          text: "Graphics initialization failed, so live controls are disabled. See the error banner above for details.",
         }),
       );
     }

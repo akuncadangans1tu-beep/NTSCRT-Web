@@ -9,11 +9,11 @@ Source (PNG / JPG / WebP)
   -> Crop                       (unmodified port/engine/src/crop.rs)
   -> Digital Video / Codec      (unmodified port/codec — real DCT + Video 1 + camera/sensor)
   -> NTSC                       (unmodified Vendor/ntsc-rs via YiqView + DeinterlaceMode::Bob)
-  -> Downscale                  (unmodified port/engine/src/downscale.wgsl — 6 kernels)
-  -> VCR Tape / Deck            (unmodified port/engine/src/glitch/vcr.{rs,wgsl} — 9 compute passes)
-  -> Glitch / TV Receiver       (port/engine/src/glitch/stage.{rs,wgsl} — 3 compute passes)
-  -> CRT Shaders                (librashader-runtime-wgpu v0.12.1 loading prepacked .wgsl.slangpkg)
-  -> WebGPU <canvas> / Lossless PNG Export
+  -> Downscale                  (downscale.wgsl on WebGPU; 1:1 CPU WASM port on WebGL2 fallback)
+  -> VCR Tape / Deck            (vcr.{rs,wgsl} on WebGPU; 1:1 CPU WASM port on WebGL2 fallback)
+  -> Glitch / TV Receiver       (glitch/stage.{rs,wgsl} on WebGPU; 1:1 CPU WASM port on WebGL2 fallback)
+  -> CRT Shaders                (librashader-runtime-wgpu v0.12.1 — WebGPU or WebGL2)
+  -> <canvas> / Lossless PNG Export
 ```
 
 All **51 official `presets/*.json`** and **7 CRT shader definitions** are fetched directly from the pinned upstream commit (`252d2c93c8fd9b032219638834dd107e0fa4283b`) during CI.
@@ -53,11 +53,12 @@ git push -u origin main
 - **Deferred to Stage 2:**
   - Video import/export (WebCodecs / GIF) and timeline keyframes
   - Screen Loop / Howlaround multi-frame feedback pass (`Screen Loop/` presets still load and apply their Downscale, NTSC, VCR, Glitch, and CRT settings)
-- **Browser / hardware requirements:**
-  - Requires WebGPU (`navigator.gpu`) with at least 5 storage buffers and 1 storage texture per shader stage (guaranteed by the core WebGPU specification).
-  - Browsers without WebGPU display an honest error notice instead of falling back to fake filters.
-  - Because `librashader` `wasm32-unknown-unknown` support is relatively new (`v0.11.0+`, `v0.12.1` used here), multi-pass shaders such as `crt-royale` may hit WebGPU validation or adapter limits on some mobile GPUs.
-  - On high-resolution images with Downscale OFF, the VCR stage enforces a memory safety check matching desktop NTSCRT and asks you to enable Downscale (e.g., `320`–`640 px`) or turn VCR off if it would exceed your GPU's buffer limit.
+- **Dual backend & browser / hardware requirements:**
+  - **Primary (WebGPU):** runs `downscale.wgsl`, `vcr.wgsl`, `glitch.wgsl`, and `librashader-runtime-wgpu` on the GPU. If hardware WebGPU is unavailable, it automatically retries with `force_fallback_adapter: true` (software WebGPU).
+  - **Automatic Compatibility Fallback (WebGL2 + CPU WASM):** on older GPUs without WebGPU (for example, **Intel HD Graphics 3000**) or browsers without `navigator.gpu`, the app automatically falls back **with zero browser flags** to exact 1:1 Rust/WASM CPU ports of `downscale.wgsl`, `vcr.wgsl`, and `glitch.wgsl` (`wasm-crate/src/cpu_compute.rs`), fed verbatim by upstream `vcr::uniforms` / `vcr::bank` / `vcr::fm_band_taps` / `receiver::draw_constants` / `CompositeSignal::signal_taps`. CRT shaders run through `wgpu`'s `webgl` (`Backends::GL` / WebGL2) backend; if a heavy shader exceeds WebGL2 limits, lighter packed shaders (`easymode`, `aperture`, `sim`, `hyllian`, etc.) are tried automatically.
+  - No fake CSS/Canvas filters are used in any mode.
+  - Because `librashader` `wasm32-unknown-unknown` support is relatively new (`v0.11.0+`, `v0.12.1` used here), multi-pass shaders such as `crt-royale` may hit WebGPU or WebGL2 validation/adapter limits on older GPUs.
+  - On high-resolution images with Downscale OFF, the VCR stage enforces a memory safety check matching desktop NTSCRT (capped at 192 MB in CPU compatibility mode) and asks you to enable Downscale (e.g., `256`–`480 px`) or turn VCR off if needed.
 
 ---
 

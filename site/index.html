@@ -13,7 +13,7 @@
       <div class="brand">
         <span class="brand-mark" aria-hidden="true"></span>
         <span class="brand-title">NTSCRT</span>
-        <span class="brand-badge">WEBGPU · WASM</span>
+        <span id="backend-badge" class="brand-badge">WEBGPU / WEBGL2 · WASM</span>
         <span class="brand-sub">Stage 1 · Still Images</span>
       </div>
 
@@ -59,7 +59,7 @@
           <div id="loading-overlay" class="loading-overlay">
             <div class="loading-card">
               <div class="spinner" aria-hidden="true"></div>
-              <div id="loading-text">Initializing NTSCRT WebAssembly &amp; WebGPU...</div>
+              <div id="loading-text">Initializing NTSCRT WebAssembly &amp; graphics backend...</div>
               <div class="loading-sub">Compiles real upstream WGSL compute shaders (downscale, VCR, TV receiver) &amp; librashader CRT runtime.</div>
             </div>
           </div>
@@ -117,11 +117,11 @@
     </div>
     <div class="modal-body">
       <p>
-        This app runs the real <code>finnmckenty/NTSCRT</code> pipeline in your browser via Rust/WebAssembly and WebGPU:
+        This app runs the real <code>finnmckenty/NTSCRT</code> pipeline in your browser via Rust/WebAssembly, using WebGPU when available or automatic WebGL2 + CPU-WASM compatibility mode on older GPUs (no browser flags needed):
         <code>Crop</code> → <code>Digital Video (DCT / Video 1 codec)</code> → <code>NTSC (ntsc-rs)</code> →
-        <code>Downscale (downscale.wgsl)</code> → <code>VCR (vcr.wgsl)</code> →
-        <code>Glitch / TV Receiver (glitch.wgsl)</code> → <code>CRT Shaders (librashader-runtime-wgpu)</code>.
-        Everything executes locally on your GPU; images never leave your device.
+        <code>Downscale</code> → <code>VCR</code> →
+        <code>Glitch / TV Receiver</code> → <code>CRT Shaders (librashader-runtime-wgpu)</code>.
+        Everything executes locally in your browser; images never leave your device.
       </p>
       <div class="diag-grid" id="diag-grid"></div>
       <h3>Stage 1 Scope Notes</h3>

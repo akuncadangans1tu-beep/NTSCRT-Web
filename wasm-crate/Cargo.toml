@@ -34,7 +34,7 @@ librashader-pack = { path = "../upstream/librashader/librashader-pack", default-
 librashader-runtime = { path = "../upstream/librashader/librashader-runtime" }
 librashader-runtime-wgpu = { path = "../upstream/librashader/librashader-runtime-wgpu", default-features = false, features = ["wgsl_preset_pack", "wgpu_webgpu"] }
 
-wgpu = { version = "30", default-features = false, features = ["wgsl", "webgpu"] }
+wgpu = { version = "30", default-features = false, features = ["wgsl", "webgpu", "webgl"] }
 
 [dependencies.web-sys]
 version = "0.3"
@@ -42,6 +42,7 @@ features = [
     "Document",
     "Element",
     "HtmlCanvasElement",
+    "Node",
     "Window",
     "console",
 ]

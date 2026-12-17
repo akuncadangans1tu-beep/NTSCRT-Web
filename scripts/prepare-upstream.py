@@ -137,12 +137,20 @@ def patch_glitch_stage(text: str) -> str:
 
 
 def patch_glitch_vcr(text: str) -> str:
-    # wgpu 30 returns Result<BufferViewMut, MapRangeError> from get_mapped_range_mut().
+    # 1) wgpu 30 returns Result<BufferViewMut, MapRangeError> from get_mapped_range_mut().
     old_map = "fm_taps.slice(..).get_mapped_range_mut().copy_from_slice(bytemuck::cast_slice(&taps));"
     new_map = 'fm_taps.slice(..).get_mapped_range_mut().expect("vcr fm taps mapped").copy_from_slice(bytemuck::cast_slice(&taps));'
     if old_map not in text:
         raise RuntimeError(f"Expected snippet not found in glitch/vcr.rs: {old_map}")
-    return text.replace(old_map, new_map, 1)
+    text = text.replace(old_map, new_map, 1)
+
+    # 2) Expose `uniforms` so the WebGL2/CPU compatibility backend feeds the exact same
+    # 336-byte VcrU buffer to its 1:1 Rust port of vcr.wgsl without duplicating math.
+    old_uni = "\nfn uniforms("
+    new_uni = "\npub fn uniforms("
+    if old_uni not in text:
+        raise RuntimeError(f"Expected snippet not found in glitch/vcr.rs: {old_uni.strip()}")
+    return text.replace(old_uni, new_uni, 1)
 
 
 WEB_ENGINE_CARGO_TOML = """\
