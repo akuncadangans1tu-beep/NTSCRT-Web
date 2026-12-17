@@ -966,6 +966,13 @@ function renderNtscTab(root) {
       ]),
     ]),
   );
+
+  // Effective chroma-critical values, readable on-screen (mobile users can't paste JSON).
+  const dbg = document.createElement("div");
+  dbg.className = "ntsc-debug";
+  const g = (k) => String(n.settings[k] ?? "-");
+  dbg.textContent = `NTSC live: enabled=${n.enabled === true} · vhs=${g("vhs_settings")} · tape=${g("vhs_tape_speed")} · loss=${g("vhs_chroma_loss")} · useField=${g("use_field")} · bandwidth=${g("bandwidth_scale")} · demod=${g("chroma_demodulation")} · lowpass=${g("chroma_lowpass_in")}/${g("chroma_lowpass_out")} · filter=${g("filter_type")} · phase=${g("video_scanline_phase_shift_offset")} · snow=${g("snow_intensity")} · lumaNoise=${g("luma_noise")} · chromaNoise=${g("chroma_noise")}`;
+  root.appendChild(dbg);
 }
 
 function renderGlitchParamControl(p, values) {
