@@ -1969,7 +1969,13 @@ pub fn run_glitch_with_scratch(src: &Image, plan: &FieldPlan, scratch: &mut CpuS
         let row_sig_n = row_n * u.sig_noise;
 
         // Precompute chroma noise taps once per row (eliminates (taps_i+taps_q) duplicate gauss_u32 calls/px).
-        if rw.noise_ire > 0.0 && !u.tv_input {
+        // Must run for every noisy row, including `tv_input`: the use site below is gated
+        // per-pixel on `!composite` (`tv_input && is_picture`), so blanking/sync/VBI pixels
+        // still read these buffers while the signal is on (same as upstream glitch.wgsl's
+        // `rw.noiseIRE > 0.0 && !composite`). Gating precompute on `!u.tv_input` left
+        // `row_ni`/`row_nq` empty and panicked with "range start index … out of range for
+        // slice of length 0" on the first non-picture pixel.
+        if rw.noise_ire > 0.0 {
             let ni_len = u.width + u.taps_i;
             let nq_len = u.width + u.taps_q;
             scratch.row_ni.resize(ni_len, 0.0);
