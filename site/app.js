@@ -142,6 +142,34 @@ function showError(title, message) {
   const banner = $("error-banner");
   $("error-title").textContent = title;
   $("error-message").textContent = message;
+  const copyBtn = $("error-copy");
+  copyBtn.hidden = false;
+  copyBtn.textContent = "Copy";
+  copyBtn.onclick = async () => {
+    const text = `${title}\n${message}`;
+    let ok = false;
+    try {
+      await navigator.clipboard.writeText(text);
+      ok = true;
+    } catch {
+      try {
+        const ta = document.createElement("textarea");
+        ta.value = text;
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.select();
+        ok = document.execCommand("copy");
+        ta.remove();
+      } catch {
+        ok = false;
+      }
+    }
+    copyBtn.textContent = ok ? "Copied!" : "Copy failed";
+    setTimeout(() => {
+      copyBtn.textContent = "Copy";
+    }, 1500);
+  };
   banner.hidden = false;
 }
 
@@ -859,8 +887,39 @@ function renderNtscTab(root) {
     }, [resetBtn]),
   );
 
+  // ntsc-rs's old VHS emulation is retired in favour of the VCR stage: the
+  // desktop app hides these controls and warns when a look still carries them
+  // (they silently change the picture, including draining its colour).
+  const retiredVhs = ["head_switching", "tracking_noise", "vhs_settings"];
+  const carried = retiredVhs.filter((k) => n.settings[k] === true);
+  if (carried.length) {
+    const labels = carried.map(
+      (k) => state.meta.ntsc_schema.find((s) => s.name === k)?.label || k,
+    );
+    root.appendChild(
+      el("div", { class: "section-card retired-vhs" }, [
+        el("p", {
+          class: "retired-vhs-text",
+          text: `This look uses ntsc-rs's old VHS emulation (${labels.join(", ")}). The VCR section replaces it — it can also mute the picture's colour.`,
+        }),
+        el("button", {
+          type: "button",
+          class: "btn-tiny",
+          text: "Turn it off",
+          onclick: () => {
+            for (const k of carried) n.settings[k] = false;
+            clearError();
+            renderInspector();
+            scheduleRender();
+          },
+        }),
+      ]),
+    );
+  }
+
   const hiddenSet = new Set(state.meta.ntsc_hidden);
   for (const node of state.meta.ntsc_schema) {
+    if (retiredVhs.includes(node.name)) continue; // hidden like the desktop; warned above
     const rendered = renderNtscNode(node, n.settings, hiddenSet);
     if (rendered) root.appendChild(rendered);
   }

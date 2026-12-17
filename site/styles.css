@@ -695,6 +695,23 @@ html, body {
   overflow: hidden;
 }
 
+.retired-vhs {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  border-color: rgba(224, 145, 69, 0.45);
+  background: var(--accent-dim, rgba(224, 145, 69, 0.1));
+}
+
+.retired-vhs-text {
+  flex: 1;
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.45;
+  color: #f3c89c;
+}
+
 .section-card summary {
   padding: 7px 10px;
   font-size: 11px;
