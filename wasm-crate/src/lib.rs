@@ -45,6 +45,12 @@ impl NtScrtSession {
         self.engine.resize_surface(width, height);
     }
 
+    /// Force a fresh WebGPU swapchain on the next render (mobile browsers can
+    /// silently invalidate the surface on blur/visibility changes).
+    pub fn force_reconfigure(&mut self) {
+        self.engine.force_reconfigure();
+    }
+
     pub fn set_source_rgba(&mut self, width: u32, height: u32, rgba: Vec<u8>) -> Result<(), JsValue> {
         self.engine
             .set_source_rgba(width, height, rgba)
