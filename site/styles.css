@@ -712,6 +712,21 @@ html, body {
   color: #f3c89c;
 }
 
+.ntsc-debug {
+  margin-top: 6px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11px;
+  line-height: 1.5;
+  color: #93a0b4;
+  background: #0b0d12;
+  border: 1px solid #232833;
+  border-radius: 7px;
+  padding: 6px 9px;
+  word-break: break-word;
+  -webkit-user-select: all;
+  user-select: all;
+}
+
 .section-card summary {
   padding: 7px 10px;
   font-size: 11px;
