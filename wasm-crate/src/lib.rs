@@ -70,6 +70,13 @@ impl NtScrtSession {
         self.engine.ntsc_chroma_meter()
     }
 
+    /// `[read, effect]` chroma probes (mean |i|+|q| x255) from the last NTSC
+    /// apply; [-1,-1] when NTSC is off. read~0 = chroma never loaded;
+    /// read ok + effect~0 = the effect zeroes chroma.
+    pub fn ntsc_chroma_probes(&self) -> Vec<f64> {
+        self.engine.ntsc_chroma_probes().to_vec()
+    }
+
     /// Execute the full pipeline and present directly to the WebGPU `<canvas>`.
     pub fn render(&mut self, config_json: &str) -> Result<String, JsValue> {
         let cfg: RenderConfig = serde_json::from_str(config_json)

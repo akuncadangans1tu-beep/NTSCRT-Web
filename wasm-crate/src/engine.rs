@@ -294,6 +294,9 @@ pub struct WebEngine {
     /// Mean per-pixel chroma span (max-min, 0..255) of the last CPU-processed
     /// frame; -1 until the first render. Powers the in-app NTSC debug readout.
     last_chroma_meter: f64,
+    /// [mean|i|+|q| after read, after effect] of the last NTSC apply (YIQ
+    /// units, x255 scale); [-1,-1] when NTSC is off. Localizes chroma loss.
+    last_ntsc_probes: [f64; 2],
 }
 
 fn now_ms() -> f64 {
@@ -362,7 +365,7 @@ fn apply_ntsc_inplace(
     settings_json: &str,
     frame: usize,
     yiq_scratch: &mut Vec<f32>,
-) -> Result<()> {
+) -> Result<(f64, f64)> {
     let full: NtscEffectFullSettings = SettingsList::<NtscEffectFullSettings>::new()
         .from_json(settings_json)
         .map_err(|e| anyhow!("ntsc settings: {e}"))?;
@@ -374,9 +377,24 @@ fn apply_ntsc_inplace(
     let mut view = YiqView::from_parts(&mut yiq_scratch[..need], (w, h), field);
     let blit = BlitInfo::from_full_frame(w, h, w * 4);
     view.set_from_strided_buffer::<Rgbx, u8, _>(&mut image.rgba, blit, ());
+    let probe_read = mean_iq(&view);
     effect.apply_effect_to_yiq(&mut view, frame, [1.0, 1.0]);
+    let probe_effect = mean_iq(&view);
     view.write_to_strided_buffer::<Rgbx, u8, _>(&mut image.rgba, blit, DeinterlaceMode::Bob, ());
-    Ok(())
+    Ok((probe_read, probe_effect))
+}
+
+/// Mean (|i| + |q|) over the chroma planes of a YIQ view (0..~1 scale).
+fn mean_iq(view: &YiqView) -> f64 {
+    let n = view.i.len();
+    if n == 0 {
+        return 0.0;
+    }
+    let mut sum = 0.0f64;
+    for k in 0..n {
+        sum += (view.i[k] as f64).abs() + (view.q[k] as f64).abs();
+    }
+    sum / n as f64
 }
 
 /// Mean per-pixel chroma span (max(r,g,b) - min(r,g,b)) over an RGBA buffer.
@@ -858,6 +876,7 @@ impl WebEngine {
             compat_cache: None,
             last_cpu_ms: 0.0,
             last_chroma_meter: -1.0,
+            last_ntsc_probes: [-1.0, -1.0],
         })
     }
 
@@ -956,6 +975,12 @@ impl WebEngine {
 
     pub fn ntsc_chroma_meter(&self) -> f64 {
         self.last_chroma_meter
+    }
+
+    /// `[read, effect]` chroma probes (mean |i|+|q| x255) from the last NTSC
+    /// apply; [-1,-1] when NTSC is off.
+    pub fn ntsc_chroma_probes(&self) -> [f64; 2] {
+        self.last_ntsc_probes
     }
 
     pub fn loaded_shader_id(&self) -> Option<&str> {
@@ -1154,6 +1179,7 @@ impl WebEngine {
                     let cropped_tex = if need_compare { Some(processed_tex.clone()) } else { None };
                     let cpu = if is_compat { Some(src_ref.clone()) } else { None };
                     self.last_chroma_meter = mean_chroma_span(&src_ref.rgba);
+                    self.last_ntsc_probes = [-1.0, -1.0];
                     ((source_width, source_height), cropped_tex, processed_tex, cpu, true)
                 } else {
                     let mut processed_img = {
@@ -1203,7 +1229,11 @@ impl WebEngine {
                     }
 
                     if let Some(ref json) = ntsc_json {
-                        apply_ntsc_inplace(&mut processed_img, json, frame, &mut self.yiq_scratch)?;
+                        let (p_read, p_effect) =
+                            apply_ntsc_inplace(&mut processed_img, json, frame, &mut self.yiq_scratch)?;
+                        self.last_ntsc_probes = [p_read * 255.0, p_effect * 255.0];
+                    } else {
+                        self.last_ntsc_probes = [-1.0, -1.0];
                     }
                     self.last_chroma_meter = mean_chroma_span(&processed_img.rgba);
 

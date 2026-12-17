@@ -984,8 +984,16 @@ function updateChromaMeter() {
   const el = document.getElementById("ntsc-debug-meter");
   if (!el || !state.session) return;
   try {
+    const parts = [];
     const v = state.session.ntsc_chroma_meter?.();
-    if (typeof v === "number" && v >= 0) el.textContent = ` · out-chroma=${v.toFixed(1)}`;
+    if (typeof v === "number" && v >= 0) parts.push(`out-chroma=${v.toFixed(1)}`);
+    const p = typeof state.session.ntsc_chroma_probes === "function"
+      ? state.session.ntsc_chroma_probes()
+      : null;
+    if (p && p.length === 2 && p[0] >= 0) {
+      parts.push(`iq-read=${p[0].toFixed(1)}`, `iq-effect=${p[1].toFixed(1)}`);
+    }
+    if (parts.length) el.textContent = " · " + parts.join(" · ");
   } catch { /* older wasm without the meter */ }
 }
 
