@@ -79,6 +79,15 @@ git push -u origin main
 
 ---
 
+## Troubleshooting
+
+- **Mobile preview black with no error:** the app force-reconfigures the
+  WebGPU surface whenever the page regains focus or visibility (browsers can
+  silently invalidate the swapchain on blur). The canvas draws a thin teal
+  edge frame — if it is visible, the surface is presenting. Open **Info** and
+  check *Renders* (must tick up), *Surface Fails*, *GPU Errors*, *Canvas
+  Size*, and *Alpha Mode* to pinpoint a display-chain issue.
+
 ## Third-Party Notices & Licenses
 
 Generated deployments copy `THIRD_PARTY_NOTICES.md`, `licenses/*`, and `librashader`'s `LICENSE.md` into `assets/licenses/`:

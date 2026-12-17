@@ -11,6 +11,10 @@ struct Uniforms {
     // 1.0 if the surface format is sRGB (convert sRGB-encoded bytes to linear),
     // 0.0 for linear/UNORM pass-through surfaces matching NTSCRT's Rgba8Unorm.
     linearize: f32,
+    // Half-thickness of the canvas edge frame in UV (1.5 px / surface size).
+    // The accent border doubles as a present-health probe: if the surface is
+    // presenting at all, this frame is visible even when the picture is black.
+    edge: vec4<f32>,
 };
 
 @group(0) @binding(0) var processed_tex: texture_2d<f32>;
@@ -45,6 +49,12 @@ fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    // Accent edge frame (UI border + present-health probe — see u.edge).
+    if (in.uv.x < u.edge.x || in.uv.x > 1.0 - u.edge.x
+        || in.uv.y < u.edge.y || in.uv.y > 1.0 - u.edge.y) {
+        return vec4<f32>(0.345, 0.706, 0.690, 1.0);
+    }
+
     // Map canvas UV [0..1] into image UV [0..1] centered with letterbox bars.
     let img_uv = (in.uv - vec2<f32>(0.5, 0.5)) * u.fit + vec2<f32>(0.5, 0.5);
     if (img_uv.x < 0.0 || img_uv.x > 1.0 || img_uv.y < 0.0 || img_uv.y > 1.0) {

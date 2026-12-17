@@ -134,6 +134,15 @@ pub struct RenderStats {
     pub storage_buffers_per_stage: u32,
     pub cpu_ms: f64,
     pub active_stages: Vec<String>,
+    /// Cumulative successful canvas presents (render liveness).
+    pub renders: u64,
+    /// Cumulative surface-acquire failures (self-heal retried once each).
+    pub surface_fails: u64,
+    /// Cumulative GPU validation errors captured after present.
+    pub gpu_errors: u64,
+    /// Canvas backing size the surface is currently configured with.
+    pub surface_w: u32,
+    pub surface_h: u32,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -150,6 +159,7 @@ pub struct AdapterInfoSummary {
     pub max_storage_buffers_per_stage: u32,
     pub max_storage_textures_per_stage: u32,
     pub surface_format: String,
+    pub surface_alpha_mode: String,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -317,6 +327,13 @@ pub struct WebEngine {
     surface_alpha_mode: wgpu::CompositeAlphaMode,
     surface_linearize: bool,
     surface_size: (u32, u32),
+    /// Present health: successful presents, surface-acquire failures, GPU
+    /// validation errors, and a pending forced reconfigure (self-heal after a
+    /// swapchain the browser invalidated — common on mobile blur/visibility).
+    present_ok: u64,
+    surface_fails: u64,
+    gpu_errors: u64,
+    need_reconfigure: bool,
     adapter_info: AdapterInfoSummary,
     last_gpu_error: Arc<Mutex<Option<String>>>,
 
@@ -893,7 +910,7 @@ impl WebEngine {
         });
         let blit_ubuf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("blit uniforms"),
-            size: 16,
+            size: 32,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -925,6 +942,7 @@ impl WebEngine {
             max_storage_buffers_per_stage: dev_limits.max_storage_buffers_per_shader_stage,
             max_storage_textures_per_stage: dev_limits.max_storage_textures_per_shader_stage,
             surface_format: format!("{surface_format:?}"),
+            surface_alpha_mode: format!("{surface_alpha_mode:?}"),
         };
 
         Ok(Self {
@@ -936,6 +954,10 @@ impl WebEngine {
             surface_alpha_mode,
             surface_linearize,
             surface_size: (width, height),
+            present_ok: 0,
+            surface_fails: 0,
+            gpu_errors: 0,
+            need_reconfigure: false,
             adapter_info,
             last_gpu_error,
             gpu_compute,
@@ -975,10 +997,11 @@ impl WebEngine {
 
     pub fn resize_surface(&mut self, width: u32, height: u32) {
         let (w, h) = (width.max(1), height.max(1));
-        if self.surface_size == (w, h) {
+        if self.surface_size == (w, h) && !self.need_reconfigure {
             return;
         }
         self.surface_size = (w, h);
+        self.need_reconfigure = false;
         self.surface.configure(
             &self.device,
             &wgpu::SurfaceConfiguration {
@@ -993,6 +1016,15 @@ impl WebEngine {
                 view_formats: vec![],
             },
         );
+    }
+
+    /// Force a fresh swapchain on the next render even when the canvas size is
+    /// unchanged. Mobile browsers can silently invalidate the surface on blur /
+    /// visibility changes and leave the canvas black with no error; a
+    /// reconfigure makes `get_current_texture` hand out a texture the
+    /// compositor will actually show again.
+    pub fn force_reconfigure(&mut self) {
+        self.need_reconfigure = true;
     }
 
     pub fn set_source_rgba(&mut self, width: u32, height: u32, rgba: Vec<u8>) -> Result<()> {
@@ -2294,24 +2326,58 @@ impl WebEngine {
             storage_buffers_per_stage: self.adapter_info.max_storage_buffers_per_stage,
             cpu_ms: (total_cpu_ms * 10.0).round() / 10.0,
             active_stages,
+            renders: self.present_ok,
+            surface_fails: self.surface_fails,
+            gpu_errors: self.gpu_errors,
+            surface_w: self.surface_size.0,
+            surface_h: self.surface_size.1,
         };
         Ok((out_val, cropped_tex, stats))
     }
 
     pub fn render_to_canvas(&mut self, cfg: &RenderConfig) -> Result<RenderStats> {
+        if self.need_reconfigure {
+            let (w, h) = self.surface_size;
+            self.resize_surface(w, h);
+        }
         self.clear_gpu_error();
         let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("ntscrt preview"),
         });
-        let (out_val, original, stats) = self.encode_pipeline(&mut enc, cfg, false)?;
+        let (out_val, original, mut stats) = self.encode_pipeline(&mut enc, cfg, false)?;
         let rendered = match out_val {
             PipelineOut::Gpu(tex) | PipelineOut::CpuReady { tex, .. } => tex,
         };
 
-        let frame = match self.surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(t)
-            | wgpu::CurrentSurfaceTexture::Suboptimal(t) => t,
-            other => return Err(anyhow!("surface texture unavailable: {other:?}")),
+        // Stage 1: acquire, converting to a fully owned result so no borrow of
+        // `self.surface` can outlive this statement (the self-heal below needs
+        // `&mut self`).
+        let acquired: Result<wgpu::Texture, String> = match self.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(t) | wgpu::CurrentSurfaceTexture::Suboptimal(t) => {
+                Ok(t)
+            }
+            other => Err(format!("{other:?}")),
+        };
+        let frame = match acquired {
+            Ok(t) => t,
+            first_err => {
+                // Self-heal: a dead or browser-invalidated swapchain (common
+                // after mobile blur/visibility reclaim) — reconfigure once and
+                // retry before giving up with an error banner.
+                self.surface_fails += 1;
+                self.need_reconfigure = true;
+                let (w, h) = self.surface_size;
+                self.resize_surface(w, h);
+                match self.surface.get_current_texture() {
+                    wgpu::CurrentSurfaceTexture::Success(t)
+                    | wgpu::CurrentSurfaceTexture::Suboptimal(t) => t,
+                    retry => {
+                        return Err(anyhow!(
+                            "surface texture unavailable: {retry:?} (before reconfigure: {first_err})"
+                        ))
+                    }
+                }
+            }
         };
         let frame_view = frame.texture.create_view(&Default::default());
 
@@ -2327,11 +2393,15 @@ impl WebEngine {
             (1.0, img_aspect / canvas_aspect)
         };
         let split_x = cfg.compare_split.unwrap_or(-1.0);
-        let u_data: [f32; 4] = [
+        let u_data: [f32; 8] = [
             fit_x,
             fit_y,
             split_x,
             if self.surface_linearize { 1.0 } else { 0.0 },
+            1.5 / cw.max(1.0),
+            1.5 / ch.max(1.0),
+            0.0,
+            0.0,
         ];
         self.queue.write_buffer(&self.blit_ubuf, 0, bytemuck::cast_slice(&u_data));
 
@@ -2384,11 +2454,18 @@ impl WebEngine {
 
         self.queue.submit([enc.finish()]);
         self.queue.present(frame);
+        self.present_ok += 1;
 
         if let Some(err) = self.take_gpu_error() {
+            self.gpu_errors += 1;
             let label = if self.backend_kind == BackendKind::WebGpu { "WebGPU" } else { "WebGL2" };
             return Err(anyhow!("{label} error: {err}"));
         }
+        stats.renders = self.present_ok;
+        stats.surface_fails = self.surface_fails;
+        stats.gpu_errors = self.gpu_errors;
+        stats.surface_w = self.surface_size.0;
+        stats.surface_h = self.surface_size.1;
         Ok(stats)
     }
 

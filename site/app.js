@@ -242,6 +242,7 @@ function updatePipelineStrip(stats) {
     });
   }
   if (stats) {
+    state.lastStats = stats;
     const dimsText = `${stats.source_width}×${stats.source_height} → ${stats.input_width}×${stats.input_height} → ${stats.render_width}×${stats.render_height} (${stats.render_multiple}×)`;
     if (state._lastDimsText !== dimsText) {
       state._lastDimsText = dimsText;
@@ -253,7 +254,7 @@ function updatePipelineStrip(stats) {
         : stats.mode === "webgpu-software"
           ? "WebGPU SW"
           : "WebGPU";
-    const perfText = `${modeTag} · CPU ${stats.cpu_ms}ms`;
+    const perfText = `${modeTag} · CPU ${stats.cpu_ms}ms · ${stats.renders} renders`;
     if (state._lastPerfText !== perfText) {
       state._lastPerfText = perfText;
       $("stat-perf").textContent = perfText;
@@ -274,6 +275,23 @@ function syncCanvasSize() {
     state.session.resize(w, h);
   }
 }
+
+// Mobile browsers can invalidate the WebGPU swapchain on blur/visibility
+// changes and leave the canvas black with no error at all. Force a fresh
+// surface when the page becomes visible/focused again, then re-render.
+function reconfigureSurface() {
+  if (!state.session) return;
+  try {
+    state.session.force_reconfigure();
+  } catch {
+    /* session not ready yet */
+  }
+  scheduleRender();
+}
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible") reconfigureSurface();
+});
+window.addEventListener("focus", reconfigureSurface);
 
 function scheduleRender() {
   updateTabDots();
@@ -2513,6 +2531,12 @@ function bindEvents() {
         ["Storage Textures/Stage", texStorageLabel],
         ["Shaders Packed", `${availableShaderIds().length} / ${(state.shaderManifest?.shaders || []).length}`],
         ["Presets Bundled", `${state.presetIndex.length}`],
+        ["Alpha Mode", info.surface_alpha_mode || "—"],
+        ["Renders", state.lastStats ? `${state.lastStats.renders}` : "—"],
+        ["Surface Fails", state.lastStats ? `${state.lastStats.surface_fails}` : "—"],
+        ["GPU Errors", state.lastStats ? `${state.lastStats.gpu_errors}` : "—"],
+        ["Canvas Size", state.lastStats ? `${state.lastStats.surface_w}×${state.lastStats.surface_h}` : "—"],
+        ...(info.fallback_reason ? [["Fallback Reason", info.fallback_reason]] : []),
       ];
       rows.forEach(([k, v]) => {
         grid.appendChild(el("div", { class: "diag-cell" }, [el("span", { text: k }), el("strong", { text: v })]));
