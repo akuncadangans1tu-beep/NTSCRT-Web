@@ -363,7 +363,6 @@ export async function exportVideoOffline({
       if (!audioClip) audioNote = "No decodable audio track found (exported video only).";
     }
 
-    const frameDurUs = Math.round(1_000_000 / fps);
     const keyframeEvery = Math.max(1, Math.round(fps * 2));
     let lastYieldMs = performance.now();
 
@@ -442,14 +441,19 @@ export async function exportVideoOffline({
         if (wantMp4) {
           chosenCodec = support.mp4Codec;
           target = new Mp4ArrayBufferTarget();
+          // mp4-muxer requires video.frameRate to be a positive integer (used as MP4 timescale).
+          // Omit it for fractional rates like 29.97 so mp4-muxer uses timescale=57600 cleanly.
+          const mp4Video = {
+            codec: "avc",
+            width: encodedWidth,
+            height: encodedHeight,
+          };
+          if (Number.isInteger(fps) && fps > 0) {
+            mp4Video.frameRate = fps;
+          }
           muxer = new Mp4Muxer({
             target,
-            video: {
-              codec: "avc",
-              width: encodedWidth,
-              height: encodedHeight,
-              frameRate: fps,
-            },
+            video: mp4Video,
             audio: audioMuxTrack,
             fastStart: "in-memory",
             firstTimestampBehavior: "offset",
@@ -493,9 +497,11 @@ export async function exportVideoOffline({
       const rgbaClamped = new Uint8ClampedArray(out.rgba.buffer, out.rgba.byteOffset, out.rgba.byteLength);
       paintCtx.putImageData(new ImageData(rgbaClamped, out.width, out.height), 0, 0);
 
+      const tsUs = Math.round((i * 1_000_000) / fps);
+      const durUs = Math.max(1, Math.round(((i + 1) * 1_000_000) / fps) - tsUs);
       const vf = new VideoFrame(paintCanvas, {
-        timestamp: i * frameDurUs,
-        duration: frameDurUs,
+        timestamp: tsUs,
+        duration: durUs,
       });
       encoder.encode(vf, { keyFrame: i % keyframeEvery === 0 });
       vf.close();
