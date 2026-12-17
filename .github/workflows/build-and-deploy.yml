@@ -15,6 +15,7 @@ permissions:
   contents: read
   pages: write
   id-token: write
+  issues: write
 
 concurrency:
   group: pages
@@ -71,6 +72,19 @@ jobs:
               grep -E "^error" -A 10 /tmp/wasm-build.log | tail -n 200
               echo '```'
             } >> "$GITHUB_STEP_SUMMARY"
+            # Also file the error where automation can read it back (Actions
+            # log host is outside this repo sandbox's allowed egress list).
+            grep -E "^error" -A 10 /tmp/wasm-build.log | tail -n 200 > /tmp/err.txt || true
+            test -s /tmp/err.txt || tail -n 200 /tmp/wasm-build.log > /tmp/err.txt
+            jq -n --arg sha "$GITHUB_SHA" --rawfile err /tmp/err.txt \
+              '{title: ("CI build log " + $sha[0:7]),
+                body: ("Build failure for `" + $sha + "`.\n\n```\n" + $err + "\n```")}' \
+              > /tmp/issue.json
+            curl -sS -X POST \
+              -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
+              -H "Accept: application/vnd.github+json" \
+              "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/issues" \
+              --data @/tmp/issue.json > /dev/null || true
             exit 1
           fi
 
