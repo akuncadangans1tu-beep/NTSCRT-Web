@@ -983,6 +983,79 @@ impl WebEngine {
         self.last_ntsc_probes
     }
 
+    /// Stage bisect: run the NTSC apply once per stage-variant (each disables
+    /// exactly one chroma-affecting stage) on the raw source image and return a
+    /// JSON array of `{ label, iq }` where iq = mean |i|+|q| x255 after the
+    /// effect. The variant whose iq jumps back up names the stage that eats
+    /// chroma in the live pipeline.
+    pub fn ntsc_bisect(&mut self, settings_json: &str, frame: usize) -> Result<String> {
+        let src = self.source.clone().context("no source image loaded")?;
+        let base: Value = serde_json::from_str(settings_json)
+            .map_err(|e| anyhow!("ntsc settings: {e}"))?;
+
+        let mut variants: Vec<(String, Value)> = Vec::new();
+        variants.push(("baseline".into(), base.clone()));
+        let mut push = |variants: &mut Vec<(String, Value)>, label: &str, edits: &[(&str, Value)]| {
+            let mut v = base.clone();
+            if let Some(obj) = v.as_object_mut() {
+                for (k, val) in edits {
+                    obj.insert((*k).into(), val.clone());
+                }
+            }
+            variants.push((label.into(), v));
+        };
+        push(&mut variants, "lowpass-in off", &[("chroma_lowpass_in", Value::from(0))]);
+        push(&mut variants, "lowpass-out off", &[("chroma_lowpass_out", Value::from(0))]);
+        push(&mut variants, "vert-blend off", &[("vhs_chroma_vert_blend", Value::from(false))]);
+        push(
+            &mut variants,
+            "delay off",
+            &[
+                ("chroma_delay_horizontal", Value::from(0.0)),
+                ("chroma_delay_vertical", Value::from(0)),
+            ],
+        );
+        push(
+            &mut variants,
+            "phase-err off",
+            &[
+                ("chroma_phase_error", Value::from(0.0)),
+                ("chroma_phase_noise_intensity", Value::from(0.0)),
+            ],
+        );
+        push(&mut variants, "demod=Box", &[("chroma_demodulation", Value::from(0))]);
+        push(&mut variants, "demod=1line", &[("chroma_demodulation", Value::from(2))]);
+        push(&mut variants, "demod=2line", &[("chroma_demodulation", Value::from(3))]);
+        push(&mut variants, "phase=0deg", &[("video_scanline_phase_shift", Value::from(0))]);
+        push(&mut variants, "luma-filter off", &[("input_luma_filter", Value::from(0))]);
+        push(&mut variants, "filter=ConstK", &[("filter_type", Value::from(0))]);
+        push(&mut variants, "field=Both", &[("use_field", Value::from(3))]);
+        push(&mut variants, "field=Alternating", &[("use_field", Value::from(0))]);
+        push(&mut variants, "chroma-noise off", &[("chroma_noise", Value::from(false))]);
+        push(
+            &mut variants,
+            "all-reducers off",
+            &[
+                ("chroma_lowpass_in", Value::from(0)),
+                ("chroma_lowpass_out", Value::from(0)),
+                ("vhs_chroma_vert_blend", Value::from(false)),
+                ("chroma_delay_horizontal", Value::from(0.0)),
+                ("chroma_delay_vertical", Value::from(0)),
+                ("chroma_phase_error", Value::from(0.0)),
+                ("chroma_phase_noise_intensity", Value::from(0.0)),
+            ],
+        );
+
+        let mut out = Vec::new();
+        for (label, v) in variants {
+            let json = serde_json::to_string(&v).map_err(|e| anyhow!("variant json: {e}"))?;
+            let mut img = src.clone();
+            let (_read, eff) = apply_ntsc_inplace(&mut img, &json, frame, &mut self.yiq_scratch)?;
+            out.push(serde_json::json!({ "label": label, "iq": eff * 255.0 }));
+        }
+        serde_json::to_string(&out).map_err(|e| anyhow!("bisect result: {e}"))
+    }
+
     pub fn loaded_shader_id(&self) -> Option<&str> {
         self.chain.as_ref().map(|c| c.id.as_str())
     }

@@ -77,6 +77,14 @@ impl NtScrtSession {
         self.engine.ntsc_chroma_probes().to_vec()
     }
 
+    /// Stage bisect: JSON array of `{ label, iq }` from running the NTSC apply
+    /// with each chroma-affecting stage disabled one at a time.
+    pub fn ntsc_bisect(&mut self, settings_json: &str, frame: u32) -> Result<String, JsValue> {
+        self.engine
+            .ntsc_bisect(settings_json, frame as usize)
+            .map_err(|e| JsValue::from_str(&format!("{e:#}")))
+    }
+
     /// Execute the full pipeline and present directly to the WebGPU `<canvas>`.
     pub fn render(&mut self, config_json: &str) -> Result<String, JsValue> {
         let cfg: RenderConfig = serde_json::from_str(config_json)
