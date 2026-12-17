@@ -978,6 +978,22 @@ function renderNtscTab(root) {
   dbg.appendChild(meterSpan);
   root.appendChild(dbg);
   updateChromaMeter();
+
+  root.appendChild(
+    el("div", { class: "ctrl ctrl-row" }, [
+      el("button", {
+        type: "button",
+        class: "btn-tiny",
+        text: "Run stage bisect",
+        title: "Re-runs the NTSC stage with each chroma-affecting stage disabled one at a time and shows which one restores color.",
+        onclick: runNtscBisect,
+      }),
+    ])
+  );
+  const bisectOut = document.createElement("div");
+  bisectOut.id = "ntsc-bisect";
+  bisectOut.className = "ntsc-debug";
+  root.appendChild(bisectOut);
 }
 
 function updateChromaMeter() {
@@ -995,6 +1011,29 @@ function updateChromaMeter() {
     }
     if (parts.length) el.textContent = " · " + parts.join(" · ");
   } catch { /* older wasm without the meter */ }
+}
+
+function runNtscBisect() {
+  const out = document.getElementById("ntsc-bisect");
+  if (!out || !state.session || typeof state.session.ntsc_bisect !== "function") return;
+  out.style.whiteSpace = "pre";
+  out.textContent = " running bisect (a few seconds)…";
+  setTimeout(() => {
+    try {
+      const json = state.session.ntsc_bisect(
+        JSON.stringify(state.config.ntsc.settings),
+        Number(state.config.frame ?? 0)
+      );
+      const rows = JSON.parse(json);
+      const base = rows.find((r) => r.label === "baseline")?.iq ?? 0;
+      const threshold = Math.max(base * 2, 30);
+      out.textContent = rows
+        .map((r) => `${r.iq >= threshold && r.label !== "baseline" ? ">> " : "   "}${r.label}: ${r.iq.toFixed(1)}`)
+        .join("\n");
+    } catch (err) {
+      out.textContent = "bisect failed: " + err;
+    }
+  }, 30);
 }
 
 function renderGlitchParamControl(p, values) {
