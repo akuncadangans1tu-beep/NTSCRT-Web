@@ -109,6 +109,20 @@ git push -u origin main
   auto-vectorizes the CPU pixel pipelines (WebGL2/CPU compat mode, export
   readback paths) — typically 1.3–2.5× on CPU-bound stages. Browser floor:
   Chrome 84+, Firefox 89+, Safari 16.4+.
+- **CPU-mirror present** (the fallback for browsers whose GPU canvas never
+  composites) pools its surface-sized target texture, records the blit and
+  the readback copy in one command-buffer submit (one sync point per frame
+  instead of two), unpacks rows straight into the final buffer, and the JS
+  side hands the returned bytes to `putImageData` with no extra full-frame
+  copy — roughly halving the mirror's per-frame overhead.
+- **WebGL2/CPU compat preview** no longer clones the full source frame per
+  video frame when no CPU stage (crop/Digital/NTSC) touched it — the
+  compat stage reads the source directly.
+- **Per-frame UI chatter is throttled**: the stats line and chroma debug
+  readout repaint at 4 Hz (`state.lastStats` stays per-frame), the canvas
+  size syncs through a `ResizeObserver` dirty flag instead of a layout read
+  on every render, and the chroma meter's full-frame scan runs every 3rd
+  frame in integer math.
 
 ## Third-Party Notices & Licenses
 

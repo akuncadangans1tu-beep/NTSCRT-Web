@@ -355,6 +355,10 @@ pub struct WebEngine {
     export_read_buf: Option<(u64, wgpu::Buffer)>,
     /// Surface-sized readback buffer for the CPU-mirror present fallback.
     mirror_read_buf: Option<(u64, wgpu::Buffer)>,
+    /// Pool: the CPU-mirror present target (surface-sized, format =
+    /// `surface_format`) — recreated only when the surface changes, instead
+    /// of allocating a fresh texture every mirror frame.
+    mirror_target: Option<wgpu::Texture>,
     yiq_scratch: Vec<f32>,
     cpu_scratch: cpu_compute::CpuScratch,
 
@@ -389,6 +393,9 @@ pub struct WebEngine {
     /// [mean|i|+|q| after read, after effect] of the last NTSC apply (YIQ
     /// units, x255 scale); [-1,-1] when NTSC is off. Localizes chroma loss.
     last_ntsc_probes: [f64; 2],
+    /// Prepares since startup — gates the full-frame chroma meter scan to
+    /// every 3rd prepare (it only feeds a debug readout).
+    prepare_tick: u64,
 }
 
 fn now_ms() -> f64 {
@@ -503,14 +510,16 @@ fn mean_iq(view: &YiqView) -> f64 {
 /// Mean per-pixel chroma span (max(r,g,b) - min(r,g,b)) over an RGBA buffer.
 /// ~0 means the image is grayscale; SMPTE-style content typically lands 30-80.
 fn mean_chroma_span(rgba: &[u8]) -> f64 {
-    let mut sum = 0.0f64;
+    // Integer max-min (identical result to the old f64 version) — auto-
+    // vectorizes under +simd128 and avoids scalar f64 math per pixel.
+    let mut sum = 0u64;
     let mut n = 0u64;
     for px in rgba.chunks_exact(4) {
-        let (r, g, b) = (px[0] as f64, px[1] as f64, px[2] as f64);
-        sum += r.max(g).max(b) - r.min(g).min(b);
+        let (r, g, b) = (px[0], px[1], px[2]);
+        sum += (r.max(g).max(b) - r.min(g).min(b)) as u64;
         n += 1;
     }
-    if n == 0 { 0.0 } else { sum / n as f64 }
+    if n == 0 { 0.0 } else { sum as f64 / n as f64 }
 }
 
 fn parse_crop(cfg: Option<&CropConfig>) -> Option<Crop> {
@@ -974,6 +983,7 @@ impl WebEngine {
             tex_crt_out: TexSlot::default(),
             export_read_buf: None,
             mirror_read_buf: None,
+            mirror_target: None,
             yiq_scratch: Vec::new(),
             cpu_scratch: cpu_compute::CpuScratch::default(),
             glitch_renderer: GlitchRenderer::default(),
@@ -991,6 +1001,7 @@ impl WebEngine {
             last_cpu_ms: 0.0,
             last_chroma_meter: -1.0,
             last_ntsc_probes: [-1.0, -1.0],
+            prepare_tick: 0,
         })
     }
 
@@ -1940,8 +1951,13 @@ impl WebEngine {
                         "cpu processed",
                     );
                     let cropped_tex = if need_compare { Some(processed_tex.clone()) } else { None };
-                    let cpu = if is_compat { Some(src_ref.clone()) } else { None };
-                    self.last_chroma_meter = mean_chroma_span(&src_ref.rgba);
+                    // No CPU copy in this branch: the compat stage reads the raw
+                    // source directly (no crop/digital/ntsc here), so cloning the
+                    // full frame on every video preview would be wasted work.
+                    let cpu: Option<Image> = None;
+                    if self.prepare_tick % 3 == 0 {
+                        self.last_chroma_meter = mean_chroma_span(&src_ref.rgba);
+                    }
                     self.last_ntsc_probes = [-1.0, -1.0];
                     ((source_width, source_height), cropped_tex, processed_tex, cpu, true)
                 } else {
@@ -2018,7 +2034,9 @@ impl WebEngine {
                     } else {
                         self.last_ntsc_probes = [-1.0, -1.0];
                     }
-                    self.last_chroma_meter = mean_chroma_span(&processed_img.rgba);
+                    if self.prepare_tick % 3 == 0 {
+                        self.last_chroma_meter = mean_chroma_span(&processed_img.rgba);
+                    }
 
                     let processed_tex = upload_rgba_into(
                         &self.device,
@@ -2047,6 +2065,7 @@ impl WebEngine {
                 same_as_source,
             });
             self.compat_cache = None;
+            self.prepare_tick = self.prepare_tick.wrapping_add(1);
         }
 
         // Lazily upload the untouched cropped source only if Compare mode is turned on.
@@ -2093,12 +2112,16 @@ impl WebEngine {
             });
             if !cache_hit {
                 let t1 = now_ms();
-                let mut img = self
-                    .prepared
-                    .as_ref()
-                    .and_then(|p| p.processed_cpu.as_ref())
-                    .context("compat CPU image missing")?
-                    .clone();
+                let mut img = match self.prepared.as_ref().and_then(|p| p.processed_cpu.as_ref()) {
+                    Some(cpu) => cpu.clone(),
+                    // A no-effect prepare stores no CPU copy — the raw source is
+                    // the stage input (that branch is crop-free by construction).
+                    None => self
+                        .source
+                        .as_ref()
+                        .context("compat stage: no source image loaded")?
+                        .clone(),
+                };
                 let mut stages = Vec::new();
                 if let Some(spec) = downscale_spec {
                     stages.push("Downscale".into());
@@ -2491,20 +2514,28 @@ impl WebEngine {
         let ch = self.surface_size.1.max(1);
         // The blit pipeline's color target is `surface_format` (see its
         // creation above), so the mirror target must match it exactly.
-        let target = self.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("mirror target"),
-            size: wgpu::Extent3d {
-                width: cw,
-                height: ch,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: self.surface_format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
+        // Pool it — allocating a fresh GPU texture every mirror frame is
+        // real churn on the WebGL2/CPU devices that use this path most.
+        let target_stale = self.mirror_target.as_ref().map_or(true, |t| {
+            t.size().width != cw || t.size().height != ch || t.format() != self.surface_format
         });
+        if target_stale {
+            self.mirror_target = Some(self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("mirror target"),
+                size: wgpu::Extent3d {
+                    width: cw,
+                    height: ch,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: self.surface_format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            }));
+        }
+        let target = self.mirror_target.as_ref().expect("mirror target");
         let target_view = target.create_view(&Default::default());
 
         // Same blit math as render_to_canvas (fit + compare split + edge).
@@ -2576,8 +2607,6 @@ impl WebEngine {
             pass.set_bind_group(0, &bg, &[]);
             pass.draw(0..3, 0..1);
         }
-        self.queue.submit([enc.finish()]);
-        self.present_ok += 1;
 
         // Read the surface-sized frame back (rows padded to 256 bytes).
         let (w, h) = (cw, ch);
@@ -2594,10 +2623,10 @@ impl WebEngine {
             self.mirror_read_buf = Some((need_bytes, buf));
         }
         let read_buf = &self.mirror_read_buf.as_ref().unwrap().1;
-        let mut cenc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("ntscrt mirror copy"),
-        });
-        cenc.copy_texture_to_buffer(
+        // One encoder, one submit: the readback copy rides the same command
+        // stream as the blit (the second submit per frame was a needless
+        // sync point, especially costly on the WebGL2 backend).
+        enc.copy_texture_to_buffer(
             target.as_image_copy(),
             wgpu::TexelCopyBufferInfo {
                 buffer: read_buf,
@@ -2609,7 +2638,8 @@ impl WebEngine {
             },
             target.size(),
         );
-        self.queue.submit([cenc.finish()]);
+        self.queue.submit([enc.finish()]);
+        self.present_ok += 1;
 
         let (tx, rx) = oneshot::channel();
         read_buf.slice(..).map_async(wgpu::MapMode::Read, move |res| {
@@ -2630,14 +2660,24 @@ impl WebEngine {
             self.surface_format,
             wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb
         );
-        let mut rgba = Vec::with_capacity((row_bytes * h) as usize);
-        for line in data.chunks(stride as usize) {
+        // Tight RGBA with alpha forced to 255 (an `opaque` composite alpha
+        // mode may leave stored alpha undefined, which would make a 2D
+        // canvas paint nothing). Write straight into the final buffer —
+        // the old per-pixel extend ran once per pixel every mirror frame.
+        let mut rgba = vec![0u8; (row_bytes as usize) * (h as usize)];
+        for (row_i, line) in data.chunks(stride as usize).enumerate() {
             let row = &line[..row_bytes as usize];
-            for px in row.chunks_exact(4) {
-                if swap_rb {
-                    rgba.extend_from_slice(&[px[2], px[1], px[0], 255]);
-                } else {
-                    rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
+            let dst = &mut rgba[row_i * (row_bytes as usize)..(row_i + 1) * (row_bytes as usize)];
+            if swap_rb {
+                for (px, four) in row.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
+                    four[0] = px[2];
+                    four[1] = px[1];
+                    four[2] = px[0];
+                    four[3] = 255;
+                }
+            } else {
+                for (px, four) in row.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
+                    four.copy_from_slice(&[px[0], px[1], px[2], 255]);
                 }
             }
         }
