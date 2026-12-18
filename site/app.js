@@ -2282,6 +2282,28 @@ function getExportClipBounds() {
   return { inTime, outTime, dur: Math.max(0.05, outTime - inTime) };
 }
 
+// Output aspect ratio from the export dialog: null = keep the source
+// shape, otherwise {w, h, label} — exporters letterbox the frame into an
+// exact WxH box of that ratio (black bars, no content cropped).
+function getExportRatio() {
+  const v = $("vexp-ratio").value;
+  if (v === "source") return null;
+  if (v === "custom") {
+    const w = Number($("vexp-ratio-w").value);
+    const h = Number($("vexp-ratio-h").value);
+    if (!(w > 0) || !(h > 0)) return null;
+    const fmt = (n) => String(Math.round(n * 100) / 100);
+    return {
+      w: Math.min(200, Math.max(1, w)),
+      h: Math.min(200, Math.max(1, h)),
+      label: `${fmt(w)}:${fmt(h)}`,
+    };
+  }
+  const m = /^(\d+(?:\.\d+)?):(\d+(?:\.\d+)?)$/.exec(v);
+  if (!m) return null;
+  return { w: Number(m[1]), h: Number(m[2]), label: v };
+}
+
 function updateVideoExportSummary() {
   if (!state.video) return;
   const fps = Number($("vexp-fps").value || 30);
@@ -2291,9 +2313,12 @@ function updateVideoExportSummary() {
   const fmt = $("vexp-format").value.toUpperCase();
   const scaleVal = Number($("vexp-scale").value || 0);
   const scaleTxt = scaleVal > 0 ? `≤ ${scaleVal}px` : "Native";
+  $("vexp-ratio-custom").hidden = $("vexp-ratio").value !== "custom";
+  const ratio = getExportRatio();
+  const ratioTxt = ratio ? ` · ratio ${ratio.label} (letterboxed)` : "";
   $("vexp-audio").disabled = isGif;
   $("vexp-summary").textContent =
-    `${formatTime(inTime)} → ${formatTime(outTime)} (${dur.toFixed(2)}s) · ${frames} frames @ ${fps} fps · ${fmt} · ${scaleTxt}` +
+    `${formatTime(inTime)} → ${formatTime(outTime)} (${dur.toFixed(2)}s) · ${frames} frames @ ${fps} fps · ${fmt} · ${scaleTxt}${ratioTxt}` +
     (isGif ? " · silent — keep clips short, GIFs get big" : "");
 }
 
@@ -2333,6 +2358,7 @@ async function runVideoExport() {
   }
   const format = $("vexp-format").value;
   const maxWidth = Number($("vexp-scale").value || 0);
+  const ratio = getExportRatio();
   const fps = Number($("vexp-fps").value || 30);
   const keepAudio = $("vexp-audio").checked;
   const { inTime, outTime } = getExportClipBounds();
@@ -2395,6 +2421,7 @@ async function runVideoExport() {
         inTime,
         outTime,
         maxWidth,
+        ratio,
         previewMaxEdge: previewMaxEdgeForMode(),
         renderConfigBase,
         configAt,
@@ -2410,6 +2437,7 @@ async function runVideoExport() {
         inTime,
         outTime,
         maxWidth,
+        ratio,
         previewMaxEdge: previewMaxEdgeForMode(),
         keepAudio,
         renderConfigBase,
@@ -2426,6 +2454,7 @@ async function runVideoExport() {
         inTime,
         outTime,
         maxWidth,
+        ratio,
         renderAtTime: async (t) => {
           const grabbed = state.videoGrabber.grab(state.video.video, previewMaxEdgeForMode());
           if (!grabbed) return;
@@ -2689,13 +2718,14 @@ function bindEvents() {
     updateVideoTransportUI();
   });
 
-  // Video export modal controls.
-  ["vexp-format", "vexp-scale", "vexp-fps", "vexp-range"].forEach((id) => {
+  // Video export modal controls (the summary handler also toggles the
+  // custom-ratio W:H inputs row).
+  ["vexp-format", "vexp-scale", "vexp-fps", "vexp-range", "vexp-ratio"].forEach((id) => {
     $(id).addEventListener("change", updateVideoExportSummary);
   });
-  for (const id of ["vexp-format", "vexp-scale", "vexp-fps", "vexp-range"]) {
-    $(id).addEventListener("change", updateVideoExportSummary);
-  }
+  ["vexp-ratio-w", "vexp-ratio-h"].forEach((id) => {
+    $(id).addEventListener("input", updateVideoExportSummary);
+  });
   $("vexp-start").addEventListener("click", runVideoExport);
   $("vexp-cancel").addEventListener("click", () => {
     state.videoAbort?.abort();
