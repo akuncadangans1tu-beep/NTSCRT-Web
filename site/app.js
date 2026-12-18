@@ -69,15 +69,24 @@ const state = {
   videoLastRenderedTime: -1,
   videoAbort: null,
 
-  // Preview present mode: "gpu" = native canvas swapchain, "cpu" = mirror
-  // readback into a 2D canvas (for browsers whose GPU canvas never composites).
+  // Preview present policy: "auto" (default — probe the GPU canvas and fall
+  // back to the CPU mirror when it isn't compositing), "gpu" or "cpu" forced
+  // from the Info dialog. Legacy ntscrt-present values are ignored so old
+  // installs re-detect automatically.
   presentMode: (() => {
     try {
-      return localStorage.getItem("ntscrt-present") === "cpu" ? "cpu" : "gpu";
+      const v = localStorage.getItem("ntscrt-present-v2");
+      return v === "gpu" || v === "cpu" ? v : "auto";
     } catch {
-      return "gpu";
+      return "auto";
     }
   })(),
+  // Auto-mode present health: last probe result, consecutive-miss counter,
+  // and a one-shot "try the GPU canvas again" request (armed on focus when
+  // running on the mirror).
+  _gpuHealthy: true,
+  _gpuMisses: 0,
+  _gpuRetry: false,
 };
 
 // After deferred session calls (set_source_rgba, resize, force_reconfigure,
@@ -109,7 +118,11 @@ window.addEventListener("unhandledrejection", (ev) => {
 
 function isWasmPoisonError(err) {
   const s = String(err || "");
-  return /recursive use of an object|RuntimeError:\s*unreachable|unreachable executed|panicked at/i.test(s);
+  // NOTE: "recursive use of an object" is wasm-bindgen's re-entrancy guard —
+  // a JS-side throw that leaves the wasm instance fully alive. It must NOT
+  // poison the session (the session gate prevents it; if one slips through,
+  // show it and keep working).
+  return /RuntimeError:\s*unreachable|unreachable executed|panicked at/i.test(s);
 }
 
 function recordSessionFailure(step, err) {
@@ -302,6 +315,12 @@ function reconfigureSurface() {
   } catch {
     /* session not ready yet */
   }
+  // Coming back to the tab while running on the CPU mirror: give the GPU
+  // canvas one hidden shot (reconfigure may have revived the swapchain) —
+  // renderNow probes it and only swaps the UI over if it composites again.
+  if (state.presentMode === "auto" && effectivePresentCpu()) {
+    state._gpuRetry = true;
+  }
   scheduleRender();
 }
 document.addEventListener("visibilitychange", () => {
@@ -309,17 +328,72 @@ document.addEventListener("visibilitychange", () => {
 });
 window.addEventListener("focus", reconfigureSurface);
 
-// ---- Present mode: GPU canvas vs CPU mirror ----
+// ---- Present mode: auto GPU ⇄ CPU mirror ----
+function effectivePresentCpu() {
+  if (state.presentMode === "cpu") return true;
+  if (state.presentMode === "gpu") return false;
+  return state._gpuHealthy === false; // auto: follow the probe
+}
+
+function presentModeLabel() {
+  if (state.presentMode === "auto") {
+    return `Auto (${effectivePresentCpu() ? "CPU mirror" : "GPU canvas"})`;
+  }
+  return state.presentMode === "gpu" ? "GPU canvas (forced)" : "CPU mirror (forced)";
+}
+
 function applyPresentModeUI() {
-  const cpu = state.presentMode === "cpu";
+  const cpu = effectivePresentCpu();
   const gpuCanvas = $("ntscrt-canvas");
   const mirrorCanvas = $("mirror-canvas");
   if (gpuCanvas) gpuCanvas.hidden = cpu;
   if (mirrorCanvas) mirrorCanvas.hidden = !cpu;
-  const btn = $("present-toggle");
-  if (btn) {
-    btn.textContent = cpu ? "CPU mirror" : "GPU canvas";
-    btn.classList.toggle("active", cpu);
+}
+
+// Sample the GPU canvas's top-left corner: the blit always paints the teal
+// edge frame (#58b4b0 ≈ rgb(88,180,176)) there first, so a present that
+// reaches the bitmap shows it — a black/letterbox corner means the swapchain
+// never composited. Returns true/false, or null when unreadable (no data).
+function probeGpuCanvas() {
+  try {
+    const src = $("ntscrt-canvas");
+    if (!src || !src.width || !src.height) return null;
+    if (!state._probeCtx) {
+      const c = document.createElement("canvas");
+      c.width = 1;
+      c.height = 1;
+      state._probeCtx = c.getContext("2d", { willReadFrequently: true });
+      if (!state._probeCtx) return null;
+    }
+    state._probeCtx.clearRect(0, 0, 1, 1);
+    state._probeCtx.drawImage(src, 0, 0, 1, 1, 0, 0, 1, 1);
+    const d = state._probeCtx.getImageData(0, 0, 1, 1).data;
+    if (d[3] === 0) return false; // transparent — nothing presented
+    return d[1] > 120 && d[2] > 110 && d[0] > 40 && d[0] < 150;
+  } catch {
+    return null;
+  }
+}
+
+// Called after every successful GPU-path render while policy is "auto".
+// Three consecutive non-teal probes → the canvas isn't compositing → switch
+// to the CPU mirror (hidden UI change + one notice).
+function trackAutoGpuRender() {
+  const ok = probeGpuCanvas();
+  if (ok === null) return; // unreadable probe — don't count it
+  if (ok) {
+    state._gpuMisses = 0;
+    return;
+  }
+  state._gpuMisses += 1;
+  if (state._gpuMisses >= 3) {
+    state._gpuMisses = 0;
+    state._gpuHealthy = false;
+    applyPresentModeUI();
+    showNotice(
+      "Preview: this browser's GPU canvas isn't compositing — switched to CPU mirror automatically (same pipeline, a bit slower).",
+    );
+    scheduleRender();
   }
 }
 
@@ -372,7 +446,12 @@ async function renderNow(opts = {}) {
   const allowDuringExport = Boolean(opts.allowDuringExport);
   if (!state.session || !state.config || state.sessionPoisoned || (state.exporting && !allowDuringExport)) return;
   // The Screen Loop step awaits WASM — never let two renders overlap.
-  if (state.renderNowBusy) return;
+  if (state.renderNowBusy) {
+    // A render (mirror readback can take a while) is already running — retry
+    // so a video step / scrub that landed mid-render isn't silently dropped.
+    setTimeout(scheduleRender, 8);
+    return;
+  }
   if (sessionBusy()) {
     // A wasm async method (mirror readback / export / Screen Loop) holds the
     // session borrow — retry shortly instead of tripping wasm-bindgen's
@@ -429,20 +508,54 @@ async function renderNow(opts = {}) {
       return;
     }
     const payload = JSON.stringify(buildRenderPayload());
-    const useMirror =
-      state.presentMode === "cpu" && typeof state.session.render_mirror === "function";
-    if (state.presentMode === "cpu" && !useMirror) {
-      // Stale wasm without the mirror method — snap back so the GPU canvas
-      // isn't left hidden with nothing painted.
-      state.presentMode = "gpu";
+    let cpuEff = effectivePresentCpu();
+    const hasMirror = typeof state.session.render_mirror === "function";
+    if (cpuEff && !hasMirror) {
+      // Stale wasm without the mirror method — fall back to the GPU canvas
+      // so nothing is left hidden with nothing painted.
+      state._gpuHealthy = true;
+      cpuEff = false;
       applyPresentModeUI();
     }
-    const json = useMirror ? await renderMirrorFrame(payload) : state.session.render(payload);
+    // One-shot hidden GPU attempt while auto-running on the mirror (armed on
+    // focus — the surface reconfigure may have revived the swapchain). The
+    // mirror stays visible; we only swap the UI over if the probe passes.
+    const attemptGpu = state._gpuRetry && state.presentMode === "auto";
+    const useMirror = cpuEff && !attemptGpu;
+    state._gpuRetry = false;
+    let json;
+    try {
+      json = useMirror ? await renderMirrorFrame(payload) : state.session.render(payload);
+    } catch (err) {
+      if (attemptGpu) {
+        // The GPU attempt failed outright (e.g. dead swapchain) — stay on
+        // the mirror silently; the next focus re-arms a retry.
+        scheduleRender();
+        return;
+      }
+      throw err;
+    }
     updateChromaMeter();
     const stats = JSON.parse(json);
     state.croppedSize = { width: stats.cropped_width, height: stats.cropped_height };
     clearError();
     updatePipelineStrip(stats);
+    // Present-health tracking for auto mode.
+    if (attemptGpu) {
+      requestAnimationFrame(() => {
+        const ok = probeGpuCanvas();
+        if (ok) {
+          state._gpuHealthy = true;
+          applyPresentModeUI();
+          showNotice("GPU canvas recovered — direct presentation resumed.");
+        } else {
+          // Still not compositing: refresh the mirror with the latest state.
+          scheduleRender();
+        }
+      });
+    } else if (!useMirror && state.presentMode === "auto") {
+      trackAutoGpuRender();
+    }
     // Keep the loop's camera running: its move plays over `seconds`.
     if (state.config.howl?.enabled && !state.video && !state.exporting) {
       scheduleRender();
@@ -2447,21 +2560,6 @@ function bindEvents() {
   });
 
   applyPresentModeUI();
-  $("present-toggle").addEventListener("click", () => {
-    state.presentMode = state.presentMode === "cpu" ? "gpu" : "cpu";
-    try {
-      localStorage.setItem("ntscrt-present", state.presentMode);
-    } catch {
-      /* private mode — session-only */
-    }
-    applyPresentModeUI();
-    showNotice(
-      state.presentMode === "cpu"
-        ? "Preview: CPU mirror — same pipeline, pixels read back to a 2D canvas (slower, but works when the GPU canvas stays black)."
-        : "Preview: GPU canvas — direct WebGPU/WebGL present.",
-    );
-    scheduleRender();
-  });
 
   $("btn-compare").addEventListener("click", () => {
     state.compareEnabled = !state.compareEnabled;
@@ -2649,6 +2747,32 @@ function bindEvents() {
       rows.forEach(([k, v]) => {
         grid.appendChild(el("div", { class: "diag-cell" }, [el("span", { text: k }), el("strong", { text: v })]));
       });
+      // Present policy control (the stage pill is gone — auto-detection is
+      // the default; this is the manual override): Auto → GPU → CPU.
+      const presentBtn = el("button", {
+        class: "btn-tiny",
+        type: "button",
+        text: presentModeLabel(),
+        title: "Preview present mode — click to cycle Auto → GPU canvas → CPU mirror",
+      });
+      presentBtn.addEventListener("click", () => {
+        state.presentMode =
+          state.presentMode === "auto" ? "gpu" : state.presentMode === "gpu" ? "cpu" : "auto";
+        state._gpuRetry = false;
+        state._gpuMisses = 0;
+        state._gpuHealthy = true; // auto re-probes from "healthy"
+        try {
+          localStorage.setItem("ntscrt-present-v2", state.presentMode);
+        } catch {
+          /* private mode — session-only */
+        }
+        presentBtn.textContent = presentModeLabel();
+        applyPresentModeUI();
+        scheduleRender();
+      });
+      grid.appendChild(
+        el("div", { class: "diag-cell" }, [el("span", { text: "Present" }), presentBtn]),
+      );
     }
     $("info-dialog").showModal();
   });
