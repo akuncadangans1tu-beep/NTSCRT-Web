@@ -574,6 +574,7 @@ async function renderNow(opts = {}) {
     const stats = JSON.parse(json);
     state.croppedSize = { width: stats.cropped_width, height: stats.cropped_height };
     clearError();
+    state._gpuSessionRebuilt = false;
     updatePipelineStrip(stats);
     // Present-health tracking for auto mode.
     if (attemptGpu) {
@@ -599,6 +600,20 @@ async function renderNow(opts = {}) {
     recordSessionFailure(state.currentStep, err);
     if (state.sessionPoisoned) {
       showError("Render Panic (WASM Reset Needed)", formatPoisonBanner(String(err)));
+    } else if (!state._gpuSessionRebuilt && isSessionFatalGpuError(err)) {
+      // Device lost / invalidated GPU objects — a fresh session on the same
+      // canvas is the only recovery. One attempt per failure streak; a
+      // successful render rearms it.
+      state._gpuSessionRebuilt = true;
+      try {
+        await rebuildSessionAfterGpuFailure();
+        clearError();
+        scheduleRender();
+        return;
+      } catch (rebuildErr) {
+        recordSessionFailure("rebuildSession", rebuildErr);
+      }
+      showError("Render Error", String(err));
     } else {
       showError("Render Error", String(err));
     }
@@ -606,6 +621,39 @@ async function renderNow(opts = {}) {
   } finally {
     state.renderNowBusy = false;
   }
+}
+
+// GPU session death that only a rebuild can fix: the device was lost or its
+// objects were invalidated (GPU-process OOM happens on low-RAM phones, and
+// exports now run their own worker-pool devices alongside the preview).
+function isSessionFatalGpuError(err) {
+  const m = String(err || "");
+  if (/device (has been )?lost|DeviceLost|out of memory|memory allocation failed/i.test(m)) return true;
+  if (/invalid due to a previous error/i.test(m)) return true;
+  if (/^(WebGPU|WebGL2) error:/i.test(m) && /invalid|lost|out of memory/i.test(m)) return true;
+  if (/^GPU error during (mirror|export):/i.test(m) && /invalid|lost|out of memory/i.test(m)) return true;
+  return false;
+}
+
+// The old session's device is gone — drop it and build a fresh NtScrtSession
+// on the same canvas (init swaps the canvas node when a prior GPU probe
+// poisoned its context), then reload the active CRT pack.
+async function rebuildSessionAfterGpuFailure() {
+  const wasmMod = state.wasm;
+  if (!wasmMod?.NtScrtSession) return false;
+  // Build first, swap second: if create() throws we keep the old session so
+  // the app keeps erroring visibly instead of going silently dead on null.
+  const fresh = gateSession(await wasmMod.NtScrtSession.create("ntscrt-canvas"));
+  state.session = fresh;
+  state.adapterInfo = JSON.parse(state.session.adapter_info_json());
+  state.sessionPoisoned = false;
+  state.poisonStep = null;
+  state.poisonCause = null;
+  const preset = state.config?.shader?.preset;
+  if (state.config?.shader?.enabled && preset) {
+    await ensureShaderLoaded(preset, { allowCompatFallback: true });
+  }
+  return true;
 }
 
 function availableShaderIds() {

@@ -28,9 +28,12 @@ async function createPool() {
   if (!resp.ok) throw new Error(`wasm fetch failed (${resp.status})`);
   const wasmModule = await WebAssembly.compileStreaming(resp);
 
-  // hardwareConcurrency, capped: every worker holds its own wasm instance +
-  // GPU context, which adds up fast on low-memory phones.
-  const size = Math.max(1, Math.min(Number(navigator.hardwareConcurrency) || 2, 4));
+  // hardwareConcurrency, capped — and never above the device's memory class:
+  // every worker holds its own wasm instance + GPU device, which can push
+  // low-RAM phones (2-3 GB) into GPU-process OOM / device-lost.
+  const mem = Number(navigator.deviceMemory) || 4;
+  const memCap = mem <= 2 ? 1 : mem <= 4 ? 2 : 4;
+  const size = Math.max(1, Math.min(Number(navigator.hardwareConcurrency) || 2, memCap));
   const workers = [];
   const ready = [];
   for (let i = 0; i < size; i++) {
