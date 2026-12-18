@@ -186,6 +186,26 @@
           </select>
         </label>
         <label class="vexp-field">
+          <span>Aspect Ratio</span>
+          <select id="vexp-ratio" class="select-compact" title="Output aspect ratio — the frame is letterboxed (black bars) into an exact WxH box; Source keeps the original shape">
+            <option value="source" selected>Source (original)</option>
+            <option value="16:9">16:9 widescreen</option>
+            <option value="4:3">4:3 classic</option>
+            <option value="1:1">1:1 square</option>
+            <option value="9:16">9:16 vertical</option>
+            <option value="21:9">21:9 ultrawide</option>
+            <option value="custom">Custom…</option>
+          </select>
+        </label>
+        <div class="vexp-field" id="vexp-ratio-custom" hidden>
+          <span>Custom ratio (W : H)</span>
+          <div class="vexp-ratio-row">
+            <input id="vexp-ratio-w" class="vexp-num" type="number" min="1" max="200" step="0.1" value="16" aria-label="Custom ratio width" />
+            <span class="vexp-colon">:</span>
+            <input id="vexp-ratio-h" class="vexp-num" type="number" min="1" max="200" step="0.1" value="9" aria-label="Custom ratio height" />
+          </div>
+        </div>
+        <label class="vexp-field">
           <span>Frame Rate</span>
           <select id="vexp-fps" class="select-compact">
             <option value="15">15 fps (fast VHS feel)</option>

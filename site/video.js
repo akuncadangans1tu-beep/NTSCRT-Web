@@ -143,6 +143,37 @@ function pickVideoBitrate(width, height, fps) {
   return Math.round(Math.max(800_000, Math.min(16_000_000, width * height * fps * 0.16)));
 }
 
+// Even dimensions (video encoders reject odd sizes).
+function evenDim(n) {
+  return Math.max(2, Math.round(n) & ~1);
+}
+
+// Exact output box for an aspect ratio: width × (h/w), both even, scaled
+// down together (ratio preserved) if the box would exceed the encoder /
+// texture budget. width <= 0 means "use the render's native width".
+function ratioBoxDims(width, ratio) {
+  let w = evenDim(width > 0 ? width : 2);
+  let h = evenDim((w * ratio.h) / ratio.w);
+  const maxPixels = 4096 * 4096;
+  if (w * h > maxPixels) {
+    const k = Math.sqrt(maxPixels / (w * h));
+    w = evenDim(w * k);
+    h = evenDim(h * k);
+  }
+  return { w, h };
+}
+
+// Letterbox `srcCanvas` (raw rendered frame) centered into `ctx`'s box
+// with black bars — the shared aspect-ratio compositor for all exporters.
+function letterboxInto(ctx, srcCanvas, boxW, boxH) {
+  ctx.fillStyle = "#000";
+  ctx.fillRect(0, 0, boxW, boxH);
+  const s = Math.min(boxW / srcCanvas.width, boxH / srcCanvas.height);
+  const dw = Math.max(1, Math.round(srcCanvas.width * s));
+  const dh = Math.max(1, Math.round(srcCanvas.height * s));
+  ctx.drawImage(srcCanvas, Math.round((boxW - dw) / 2), Math.round((boxH - dh) / 2), dw, dh);
+}
+
 export async function probeVideoExportSupport(width = 640, height = 480, fps = 30) {
   const ew = Math.max(2, width & ~1);
   const eh = Math.max(2, height & ~1);
@@ -386,6 +417,7 @@ export async function exportVideoOffline({
   inTime,
   outTime,
   maxWidth,
+  ratio = null,
   previewMaxEdge,
   keepAudio,
   renderConfigBase,
@@ -404,6 +436,10 @@ export async function exportVideoOffline({
 
   const paintCanvas = document.createElement("canvas");
   const paintCtx = paintCanvas.getContext("2d");
+  // Raw per-frame pixels land here first when an aspect-ratio box is active
+  // (paintCanvas then holds the letterboxed output box instead).
+  const frameCanvas = document.createElement("canvas");
+  const frameCtx = frameCanvas.getContext("2d");
 
   let encoder = null;
   let muxer = null;
@@ -486,6 +522,13 @@ export async function exportVideoOffline({
       if (!encoder) {
         encodedWidth = Math.max(2, out.width & ~1);
         encodedHeight = Math.max(2, out.height & ~1);
+        if (ratio) {
+          // Exact output box: the width preset (or native render width) ×
+          // the chosen aspect ratio; frames are letterboxed into it below.
+          const box = ratioBoxDims(maxWidth > 0 ? maxWidth : out.width, ratio);
+          encodedWidth = box.w;
+          encodedHeight = box.h;
+        }
         paintCanvas.width = encodedWidth;
         paintCanvas.height = encodedHeight;
 
@@ -597,7 +640,7 @@ export async function exportVideoOffline({
       // canvas putImageData round-trip. Falls back to the canvas path when
       // dimensions are odd (encoders want even) or the constructor rejects.
       let vf = null;
-      if (out.width === encodedWidth && out.height === encodedHeight) {
+      if (!ratio && out.width === encodedWidth && out.height === encodedHeight) {
         try {
           vf = new VideoFrame(rgbaClamped, {
             format: "RGBA",
@@ -611,7 +654,18 @@ export async function exportVideoOffline({
         }
       }
       if (!vf) {
-        paintCtx.putImageData(new ImageData(rgbaClamped, out.width, out.height), 0, 0);
+        if (ratio) {
+          // Letterbox: raw frame → temp canvas → fit centered into the
+          // exact ratio box (black bars), then encode the box.
+          if (frameCanvas.width !== out.width || frameCanvas.height !== out.height) {
+            frameCanvas.width = out.width;
+            frameCanvas.height = out.height;
+          }
+          frameCtx.putImageData(new ImageData(rgbaClamped, out.width, out.height), 0, 0);
+          letterboxInto(paintCtx, frameCanvas, encodedWidth, encodedHeight);
+        } else {
+          paintCtx.putImageData(new ImageData(rgbaClamped, out.width, out.height), 0, 0);
+        }
         vf = new VideoFrame(paintCanvas, {
           timestamp: tsUs,
           duration: durUs,
@@ -704,6 +758,7 @@ export async function exportGifOffline({
   inTime,
   outTime,
   maxWidth,
+  ratio = null,
   previewMaxEdge,
   renderConfigBase,
   configAt,
@@ -721,6 +776,11 @@ export async function exportGifOffline({
 
   const gif = GIFEncoder();
   const delayMs = 1000 / fps;
+  // Letterbox canvases for aspect-ratio output: raw frame → box → gifenc.
+  const frameCanvas = document.createElement("canvas");
+  const frameCtx = frameCanvas.getContext("2d");
+  const boxCanvas = document.createElement("canvas");
+  const boxCtx = boxCanvas.getContext("2d", { willReadFrequently: true });
   let encodedWidth = 0;
   let encodedHeight = 0;
   const startMs = performance.now();
@@ -803,11 +863,38 @@ export async function exportGifOffline({
       const out = await raceAbort(session.export_rgba(JSON.stringify(frameCfg), maxWidth), signal);
       encodedWidth = out.width;
       encodedHeight = out.height;
+      if (ratio) {
+        const box = ratioBoxDims(maxWidth > 0 ? maxWidth : out.width, ratio);
+        encodedWidth = box.w;
+        encodedHeight = box.h;
+        if (boxCanvas.width !== encodedWidth || boxCanvas.height !== encodedHeight) {
+          boxCanvas.width = encodedWidth;
+          boxCanvas.height = encodedHeight;
+        }
+      }
 
       // export_rgba returns a JS-owned Uint8Array (byteOffset 0, exact-length
       // buffer) — required by gifenc, which rebuilds typed views over
       // input.buffer without honoring byteOffset.
-      const pixels = out.rgba instanceof Uint8Array ? out.rgba : new Uint8Array(out.rgba);
+      const raw = out.rgba instanceof Uint8Array ? out.rgba : new Uint8Array(out.rgba);
+      let pixels;
+      if (ratio) {
+        // Letterbox into the ratio box; gifenc indexes the composited pixels.
+        if (frameCanvas.width !== out.width || frameCanvas.height !== out.height) {
+          frameCanvas.width = out.width;
+          frameCanvas.height = out.height;
+        }
+        frameCtx.putImageData(
+          new ImageData(new Uint8ClampedArray(raw.buffer, raw.byteOffset, raw.byteLength), out.width, out.height),
+          0,
+          0,
+        );
+        letterboxInto(boxCtx, frameCanvas, encodedWidth, encodedHeight);
+        const boxImg = boxCtx.getImageData(0, 0, encodedWidth, encodedHeight);
+        pixels = new Uint8Array(boxImg.data.buffer, boxImg.data.byteOffset, boxImg.data.byteLength);
+      } else {
+        pixels = raw;
+      }
       // Refresh the palette on scene change (sampled drift), every 15 frames
       // as a safety net, or when absent — otherwise reuse it (grain alone
       // averages ~20 mean-abs-diff; real cuts spike well past 40).
@@ -867,6 +954,7 @@ export async function exportVideoMediaRecorder({
   inTime,
   outTime,
   maxWidth = 0,
+  ratio = null,
   renderAtTime,
   onProgress,
   signal,
@@ -886,7 +974,18 @@ export async function exportVideoMediaRecorder({
   // output canvas instead of the preview canvas whenever a width is chosen.
   let outCanvas = canvas;
   let blitToOut = null;
-  if (maxWidth > 0 && canvas.width > 0 && canvas.height > 0 && canvas.width !== maxWidth) {
+  if (ratio && canvas.width > 0 && canvas.height > 0) {
+    // Letterbox into an exact ratio box (width preset or preview width).
+    const box = ratioBoxDims(maxWidth > 0 ? maxWidth : canvas.width, ratio);
+    const boxCanvas = document.createElement("canvas");
+    boxCanvas.width = box.w;
+    boxCanvas.height = box.h;
+    const boxCtx = boxCanvas.getContext("2d");
+    boxCtx.imageSmoothingEnabled = true;
+    boxCtx.imageSmoothingQuality = "high";
+    outCanvas = boxCanvas;
+    blitToOut = () => letterboxInto(boxCtx, canvas, box.w, box.h);
+  } else if (maxWidth > 0 && canvas.width > 0 && canvas.height > 0 && canvas.width !== maxWidth) {
     const outH = Math.max(1, Math.round((canvas.height * maxWidth) / canvas.width));
     const scaled = document.createElement("canvas");
     scaled.width = maxWidth;

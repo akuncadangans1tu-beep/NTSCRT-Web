@@ -1233,6 +1233,30 @@ code {
   padding: 0 8px;
 }
 
+/* Custom aspect-ratio row (W : H number inputs) in the export dialog. */
+.vexp-ratio-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.vexp-num {
+  width: 100%;
+  min-width: 0;
+  height: 34px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius);
+  background: var(--bg);
+  color: var(--text);
+  padding: 0 8px;
+  font-size: 12px;
+}
+
+.vexp-colon {
+  color: var(--text-muted);
+  font-size: 13px;
+}
+
 .vexp-check {
   display: flex;
   align-items: center;
