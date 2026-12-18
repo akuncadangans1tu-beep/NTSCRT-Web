@@ -1116,23 +1116,38 @@ impl WebEngine {
         let (w, h) = (width.max(1), height.max(1));
         let mut webgpu_err = "navigator.gpu is unavailable in this browser".to_string();
         if has_webgpu_api() {
-            match try_init_webgpu_offscreen(web_sys::OffscreenCanvas::new(w, h)).await {
-                Ok((surface, adapter, size, mode, reason)) => {
-                    return Self::finish_init(BackendKind::WebGpu, surface, adapter, size, mode, reason)
+            // web-sys' OffscreenCanvas constructor is fallible (JsValue error).
+            match web_sys::OffscreenCanvas::new(w, h) {
+                Ok(canvas) => match try_init_webgpu_offscreen(canvas).await {
+                    Ok((surface, adapter, size, mode, reason)) => {
+                        return Self::finish_init(
+                            BackendKind::WebGpu,
+                            surface,
+                            adapter,
+                            size,
+                            mode,
+                            reason,
+                        )
                         .await;
-                }
+                    }
+                    Err(err) => {
+                        webgpu_err = err;
+                        web_sys::console::warn_1(&wasm_bindgen::JsValue::from_str(&format!(
+                            "[ntscrt-web] worker WebGPU unavailable ({webgpu_err}); falling back to WebGL2."
+                        )));
+                    }
+                },
                 Err(err) => {
-                    webgpu_err = err;
-                    web_sys::console::warn_1(&wasm_bindgen::JsValue::from_str(&format!(
-                        "[ntscrt-web] worker WebGPU unavailable ({webgpu_err}); falling back to WebGL2."
-                    )));
+                    webgpu_err = format!("OffscreenCanvas::new({w}x{h}) failed: {err:?}");
                 }
             }
         }
         // Fresh canvas for the fallback: a failed WebGPU attempt can leave the
         // first canvas poisoned for getContext("webgl2") — the same reason the
         // on-screen path swaps in a clone.
-        let (surface, adapter, size) = init_webgl2_offscreen(web_sys::OffscreenCanvas::new(w, h))
+        let fallback_canvas = web_sys::OffscreenCanvas::new(w, h)
+            .map_err(|e| anyhow!("OffscreenCanvas::new({w}x{h}): {e:?}"))?;
+        let (surface, adapter, size) = init_webgl2_offscreen(fallback_canvas)
             .await
             .map_err(|gl_err| anyhow!("worker WebGL2 could not start: {gl_err:#}"))?;
         Self::finish_init(
