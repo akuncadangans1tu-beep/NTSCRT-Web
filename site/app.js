@@ -116,6 +116,10 @@ const state = {
   // classic main-thread session (fallback).
   workerMode: false,
   _previewWorker: null,
+  // Recovery bookkeeping: first successful worker frame, and a one-shot
+  // latch so worker → main-thread fallback can never run twice.
+  _workerRenderOk: false,
+  _workerFallbackTried: false,
   // ANY slider drag drops the canvas DPR (quarter pixels for CRT, blit,
   // present, and mirror readback); stageDragging additionally arms the
   // 640px CPU-stage cap for NTSC/Digital sliders.
@@ -494,6 +498,13 @@ function scheduleSessionRetry() {
   if (state._busyRetries > 75) {
     if (!state._busyGaveUp) {
       state._busyGaveUp = true;
+      // In worker mode "busy forever" means the worker's RPC chain is
+      // wedged (a call that never answers) — recover by dropping to the
+      // main-thread session instead of pausing the preview for good.
+      if (state.workerMode) {
+        void fallbackToMainThreadSession("session wedged (~30 s busy)");
+        return;
+      }
       showNotice(
         "Preview paused — the render session has been busy for ~30 s. It resumes automatically if the session frees up; reload the page if this persists.",
         10000,
@@ -606,10 +617,24 @@ async function renderNow(opts = {}) {
       return;
     }
     if (loadedId !== state.config.shader.preset) {
-      if (!state.loadingShader) {
-        ensureShaderLoaded(state.config.shader.preset, { allowCompatFallback: true });
+      if (state.loadingShader) return; // load already in flight
+      const ok = await ensureShaderLoaded(state.config.shader.preset, {
+        allowCompatFallback: true,
+      });
+      if (!ok) {
+        // Never deadlock the preview on a shader load: render without CRT
+        // and say so (Crop/Digital/NTSC/Downscale/VCR/Glitch unaffected).
+        state.config.shader.enabled = false;
+        state.config.shader.preset = null;
+        updateTabDots();
+        showNotice(
+          "CRT shader could not load — the preview continues without it (Crop / Digital / NTSC / Downscale / VCR / Glitch unaffected).",
+          9000,
+        );
+        // fall through and render now
+      } else {
+        return; // ensureShaderLoaded scheduled the next render
       }
-      return;
     }
   }
   if (state._stageDirty) {
@@ -662,7 +687,10 @@ async function renderNow(opts = {}) {
     state._gpuRetry = false;
     let json;
     try {
-      json = useMirror ? await renderMirrorFrame(payload) : await state.session.render(payload);
+      const renderP = useMirror ? renderMirrorFrame(payload) : state.session.render(payload);
+      // A worker render that never answers would wedge renderNowBusy and
+      // freeze every later input — time out and recover (catch below).
+      json = state.workerMode ? await withTimeout(renderP, 30000, "preview render") : await renderP;
     } catch (err) {
       if (attemptGpu) {
         // The GPU attempt failed outright (e.g. dead swapchain) — stay on
@@ -675,6 +703,7 @@ async function renderNow(opts = {}) {
     await updateChromaMeter();
     const stats = JSON.parse(json);
     state.croppedSize = { width: stats.cropped_width, height: stats.cropped_height };
+    if (state.workerMode) state._workerRenderOk = true; // worker proved itself
     clearError();
     state._gpuSessionRebuilt = false;
     // Skip the per-render DOM write while a slider drag owns the thread —
@@ -701,6 +730,16 @@ async function renderNow(opts = {}) {
       scheduleRender();
     }
   } catch (err) {
+    // The worker's FIRST frame failed (or the worker died before it): fall
+    // back to the proven main-thread session instead of leaving an error
+    // over a dead preview. Later failures keep the normal recovery paths.
+    if (state.workerMode && !state._workerRenderOk) {
+      try {
+        if (await fallbackToMainThreadSession(String(err).slice(0, 160))) return;
+      } catch {
+        /* fall through to the normal error handling */
+      }
+    }
     recordSessionFailure(state.currentStep, err);
     if (state.sessionPoisoned) {
       showError("Render Panic (WASM Reset Needed)", formatPoisonBanner(String(err)));
@@ -811,6 +850,25 @@ function createPreviewSessionProxy(worker) {
   );
 }
 
+// Reject if `p` hasn't settled within `ms` — a hung worker RPC must never
+// wedge boot, a render, or a rebuild (the callers fall back to the
+// main-thread session instead).
+function withTimeout(p, ms, label) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms} ms`)), ms);
+    p.then(
+      (v) => {
+        clearTimeout(timer);
+        resolve(v);
+      },
+      (e) => {
+        clearTimeout(timer);
+        reject(e);
+      },
+    );
+  });
+}
+
 async function createWorkerSession() {
   const worker = new Worker(new URL("./preview-worker.js", import.meta.url), {
     type: "module",
@@ -828,13 +886,14 @@ async function createWorkerSession() {
     const width = Math.max(1, canvas?.width || 960);
     const height = Math.max(1, canvas?.height || 720);
     const proxy = createPreviewSessionProxy(worker);
-    await proxy.__init(module, width, height);
+    // A worker that never answers (script load stall, wedged init) must not
+    // hang boot forever — time out and let the main-thread path take over.
+    await withTimeout(proxy.__init(module, width, height), 20000, "preview worker init");
     state.workerMode = true;
     state._previewWorker = worker;
     worker.addEventListener("error", (ev) => {
-      showError(
-        "Preview Worker Crashed",
-        String(ev.message || "preview worker error — reload the page"),
+      void fallbackToMainThreadSession(
+        `worker crashed: ${ev.message || "script error"}`,
       );
     });
     return proxy;
@@ -846,6 +905,47 @@ async function createWorkerSession() {
     }
     throw err;
   }
+}
+
+// One-shot recovery: the preview worker misbehaved (init/render/crash/
+// wedge) — tear it down and rebuild the proven main-thread session so the
+// preview always comes back instead of leaving an error over a dead
+// canvas. Runs at most once per page load.
+async function fallbackToMainThreadSession(reason) {
+  if (!state.workerMode || state._workerFallbackTried) return false;
+  state._workerFallbackTried = true;
+  console.warn("preview worker → main-thread fallback:", reason);
+  try {
+    state._previewWorker?.terminate();
+  } catch {
+    /* already gone */
+  }
+  state._previewWorker = null;
+  state.workerMode = false;
+  const wasmMod = state.wasm;
+  if (!wasmMod?.NtScrtSession) return false;
+  try {
+    // Build first, swap second (same discipline as the GPU rebuild).
+    const fresh = gateSession(await wasmMod.NtScrtSession.create("ntscrt-canvas"));
+    state.session = fresh;
+  } catch (err) {
+    state._workerFallbackTried = false; // allow a later retry (e.g. rebuild path)
+    showError("Preview Recovery Failed", String(err));
+    return false;
+  }
+  applyPresentModeUI();
+  await finishSessionRebuild();
+  // The main-thread session gets a clean wedge budget — without this the
+  // old worker-side backoff counters would block every future retry.
+  state._busyRetries = 0;
+  state._busyGaveUp = false;
+  state._renderPending = false;
+  showNotice(
+    `Preview worker problem (${String(reason).slice(0, 140)}) — switched to the built-in main-thread renderer.`,
+    9000,
+  );
+  scheduleRender();
+  return true;
 }
 
 // Shared tail of both rebuild paths: re-read adapter info, clear the poison
@@ -869,14 +969,27 @@ async function rebuildSessionAfterGpuFailure() {
   if (state.workerMode) {
     // Build first, swap second — the worker only replaces its session
     // after create_offscreen succeeds (see preview-worker.js __rebuild).
+    // A wedged worker chain (RPC that never answers) must not wedge the
+    // rebuild: time out, then drop to the main-thread session.
     try {
       const canvas = $("ntscrt-canvas");
-      await state.session.__rebuild(
-        Math.max(1, canvas?.width || 960),
-        Math.max(1, canvas?.height || 720),
+      await withTimeout(
+        state.session.__rebuild(
+          Math.max(1, canvas?.width || 960),
+          Math.max(1, canvas?.height || 720),
+        ),
+        15000,
+        "preview worker rebuild",
       );
       return await finishSessionRebuild();
-    } catch {
+    } catch (err) {
+      try {
+        if (await fallbackToMainThreadSession(`rebuild failed: ${String(err).slice(0, 120)}`)) {
+          return true;
+        }
+      } catch {
+        /* fall through */
+      }
       return false;
     }
   }
