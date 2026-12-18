@@ -107,6 +107,17 @@ const state = {
   _stageCapUsed: false,
   _renderPending: false,
   _retryTimer: null,
+  // Preview session placement: workerMode = the NtScrtSession lives in
+  // preview-worker.js (ntsc-rs-web architecture — rendering + CRT off the
+  // main thread) and presents through the CPU-mirror path; false = the
+  // classic main-thread session (fallback).
+  workerMode: false,
+  _previewWorker: null,
+  // ANY slider drag drops the canvas DPR (quarter pixels for CRT, blit,
+  // present, and mirror readback); stageDragging additionally arms the
+  // 640px CPU-stage cap for NTSC/Digital sliders.
+  sliderDragging: false,
+  _dprUsed: false,
 };
 
 // After deferred session calls (set_source_rgba, resize, force_reconfigure,
@@ -320,17 +331,18 @@ function syncCanvasSize() {
   if (!state.session) return;
   const stage = $("canvas-stage");
   const canvas = $("ntscrt-canvas");
-  // While an NTSC/Digital slider is dragged, drop the DPR multiplier: the
-  // CRT pass, blit, present, and mirror readback then run at a quarter of
-  // the pixels, which is what keeps the preview live on weak GPUs (the
-  // pointer-up settle render restores full sharpness in the same pass as
-  // the full-quality stage).
-  const dpr = Math.min(window.devicePixelRatio || 1, state.stageDragging ? 1 : 2);
+  // While ANY slider is dragged, drop the DPR multiplier: the CRT pass,
+  // blit, present, and mirror readback then run at a quarter of the
+  // pixels — the dominant per-drag cost on weak GPUs. The pointer-up
+  // settle render restores full sharpness together with the full-quality
+  // CPU stage (NTSC/Digital drags).
+  const dpr = Math.min(window.devicePixelRatio || 1, state.sliderDragging ? 1 : 2);
   const w = Math.max(1, Math.round(stage.clientWidth * dpr));
   const h = Math.max(1, Math.round(stage.clientHeight * dpr));
   if (canvas.width !== w || canvas.height !== h) {
     canvas.width = w;
     canvas.height = h;
+    if (state.sliderDragging) state._dprUsed = true;
     state.session.resize(w, h);
   }
 }
@@ -348,7 +360,8 @@ function reconfigureSurface() {
   // Coming back to the tab while running on the CPU mirror: give the GPU
   // canvas one hidden shot (reconfigure may have revived the swapchain) —
   // renderNow probes it and only swaps the UI over if it composites again.
-  if (state.presentMode === "auto" && effectivePresentCpu()) {
+  // Worker mode has no visible GPU canvas to probe — never arm the retry.
+  if (!state.workerMode && state.presentMode === "auto" && effectivePresentCpu()) {
     state._gpuRetry = true;
   }
   scheduleRender();
@@ -360,12 +373,16 @@ window.addEventListener("focus", reconfigureSurface);
 
 // ---- Present mode: auto GPU ⇄ CPU mirror ----
 function effectivePresentCpu() {
+  // Worker mode: the engine renders to its private OffscreenCanvas — the
+  // only way pixels reach the screen is the mirror path (putImageData).
+  if (state.workerMode) return true;
   if (state.presentMode === "cpu") return true;
   if (state.presentMode === "gpu") return false;
   return state._gpuHealthy === false; // auto: follow the probe
 }
 
 function presentModeLabel() {
+  if (state.workerMode) return "Worker thread (mirror present)";
   if (state.presentMode === "auto") {
     return `Auto (${effectivePresentCpu() ? "CPU mirror" : "GPU canvas"})`;
   }
@@ -523,25 +540,30 @@ function buildRenderPayload() {
 const CPU_STAGE_SLIDER = 'input[type="range"][data-stage="cpu"]';
 
 function endStageDrag() {
-  if (!state.stageDragging) return;
+  if (!state.sliderDragging && !state.stageDragging) return;
+  // One settle render restores everything the drag reduced: full
+  // device-pixel-ratio (always) and the 640px CPU stage (NTSC/Digital).
+  const settle = state._dprUsed || state._stageCapUsed;
+  state.sliderDragging = false;
   state.stageDragging = false;
-  // Restore full device-pixel-ratio on the settle render.
+  state._stageCapUsed = false;
+  state._dprUsed = false;
   state._stageDirty = true;
-  if (state._stageCapUsed) {
-    state._stageCapUsed = false;
-    scheduleRender();
-  }
+  if (settle) scheduleRender();
 }
 
 document.addEventListener(
   "pointerdown",
   (e) => {
     const t = e.target;
-    if (t && t.matches && t.matches(CPU_STAGE_SLIDER)) {
-      state.stageDragging = true;
-      // Re-sync the canvas at drag DPR on the next render.
-      state._stageDirty = true;
-    }
+    if (!t || !t.matches || !t.matches('input[type="range"]')) return;
+    // Every slider drag drops the canvas DPR — CRT, blit, present, and
+    // mirror readback all run at a quarter of the pixels until release.
+    state.sliderDragging = true;
+    state._stageDirty = true;
+    // NTSC/Digital sliders additionally ask the engine for the 640px
+    // CPU stage (their YIQ/codec pass runs at stage resolution).
+    if (t.matches(CPU_STAGE_SLIDER)) state.stageDragging = true;
   },
   true,
 );
@@ -574,7 +596,7 @@ async function renderNow(opts = {}) {
     let loadedId = null;
     try {
       state.currentStep = "loaded_shader_id";
-      loadedId = state.session.loaded_shader_id();
+      loadedId = await state.session.loaded_shader_id();
     } catch (err) {
       recordSessionFailure(state.currentStep, err);
       showError("Runtime Poisoned", formatPoisonBanner(String(err)));
@@ -631,12 +653,13 @@ async function renderNow(opts = {}) {
     // One-shot hidden GPU attempt while auto-running on the mirror (armed on
     // focus — the surface reconfigure may have revived the swapchain). The
     // mirror stays visible; we only swap the UI over if the probe passes.
-    const attemptGpu = state._gpuRetry && state.presentMode === "auto";
+    // Worker mode has no visible GPU canvas — the attempt can never pass.
+    const attemptGpu = !state.workerMode && state._gpuRetry && state.presentMode === "auto";
     const useMirror = cpuEff && !attemptGpu;
     state._gpuRetry = false;
     let json;
     try {
-      json = useMirror ? await renderMirrorFrame(payload) : state.session.render(payload);
+      json = useMirror ? await renderMirrorFrame(payload) : await state.session.render(payload);
     } catch (err) {
       if (attemptGpu) {
         // The GPU attempt failed outright (e.g. dead swapchain) — stay on
@@ -646,7 +669,7 @@ async function renderNow(opts = {}) {
       }
       throw err;
     }
-    updateChromaMeter();
+    await updateChromaMeter();
     const stats = JSON.parse(json);
     state.croppedSize = { width: stats.cropped_width, height: stats.cropped_height };
     clearError();
@@ -726,17 +749,103 @@ function isSessionFatalGpuError(err) {
   return false;
 }
 
-// The old session's device is gone — drop it and build a fresh NtScrtSession
-// on the same canvas (init swaps the canvas node when a prior GPU probe
-// poisoned its context), then reload the active CRT pack.
-async function rebuildSessionAfterGpuFailure() {
-  const wasmMod = state.wasm;
-  if (!wasmMod?.NtScrtSession) return false;
-  // Build first, swap second: if create() throws we keep the old session so
-  // the app keeps erroring visibly instead of going silently dead on null.
-  const fresh = gateSession(await wasmMod.NtScrtSession.create("ntscrt-canvas"));
-  state.session = fresh;
-  state.adapterInfo = JSON.parse(state.session.adapter_info_json());
+// ---- Preview session in a worker (ntsc-rs-web architecture) ---------------
+// The engine, CRT compiles, and every render live in preview-worker.js; the
+// main thread stays free for input, and frames return through the existing
+// CPU-mirror present path (renderMirrorFrame → putImageData). All calls are
+// async promises — `await` on a fallback (gate-wrapped) session still
+// resolves to the same sync values, so both paths share every call site.
+
+function createPreviewSessionProxy(worker) {
+  let nextId = 1;
+  const pending = new Map();
+  worker.addEventListener("message", (ev) => {
+    const { id, ok, value, error } = ev.data || {};
+    const slot = pending.get(id);
+    if (!slot) return;
+    pending.delete(id);
+    if (ok) slot.resolve(value);
+    else slot.reject(new Error(error || "preview worker call failed"));
+  });
+  worker.addEventListener("error", (ev) => {
+    const err = new Error(ev.message || "preview worker crashed");
+    for (const slot of pending.values()) slot.reject(err);
+    pending.clear();
+  });
+  return new Proxy(
+    {},
+    {
+      get(_target, prop) {
+        if (
+          typeof prop !== "string" ||
+          prop === "then" ||
+          prop === "catch" ||
+          prop === "toJSON"
+        ) {
+          return undefined;
+        }
+        return (...args) => {
+          const promise = new Promise((resolve, reject) => {
+            const id = nextId++;
+            pending.set(id, { resolve, reject });
+            try {
+              // postMessage runs synchronously, so call order IS worker
+              // order: set_source_rgba always lands before the render that
+              // consumes it (the worker's strict chain does the rest).
+              worker.postMessage({ id, method: prop, args });
+            } catch (err) {
+              pending.delete(id);
+              reject(err);
+            }
+          });
+          // Silence unhandled rejections from fire-and-forget calls
+          // (resize, set_source_rgba, …); awaiters still receive errors.
+          promise.catch(() => {});
+          return promise;
+        };
+      },
+    },
+  );
+}
+
+async function createWorkerSession() {
+  const worker = new Worker(new URL("./preview-worker.js", import.meta.url), {
+    type: "module",
+  });
+  try {
+    // Compile the wasm once here and hand the module over — same trick as
+    // export-pool.js (a structured clone of WebAssembly.Module is cheap).
+    const resp = await fetch(new URL("./pkg/ntscrt_web_bg.wasm", import.meta.url));
+    if (!resp.ok) throw new Error(`wasm fetch failed (${resp.status})`);
+    const module = await WebAssembly.compileStreaming(resp);
+    const canvas = $("ntscrt-canvas");
+    const width = Math.max(1, canvas?.width || 960);
+    const height = Math.max(1, canvas?.height || 720);
+    const proxy = createPreviewSessionProxy(worker);
+    await proxy.__init(module, width, height);
+    state.workerMode = true;
+    state._previewWorker = worker;
+    worker.addEventListener("error", (ev) => {
+      showError(
+        "Preview Worker Crashed",
+        String(ev.message || "preview worker error — reload the page"),
+      );
+    });
+    return proxy;
+  } catch (err) {
+    try {
+      worker.terminate();
+    } catch {
+      /* already gone */
+    }
+    throw err;
+  }
+}
+
+// Shared tail of both rebuild paths: re-read adapter info, clear the poison
+// bookkeeping, and reload the active CRT pack against the fresh session.
+async function finishSessionRebuild() {
+  state.adapterInfo = JSON.parse(await state.session.adapter_info_json());
   state.sessionPoisoned = false;
   state.poisonStep = null;
   state.poisonCause = null;
@@ -745,6 +854,33 @@ async function rebuildSessionAfterGpuFailure() {
     await ensureShaderLoaded(preset, { allowCompatFallback: true });
   }
   return true;
+}
+
+// The old session's device is gone — drop it and build a fresh NtScrtSession
+// on the same canvas (init swaps the canvas node when a prior GPU probe
+// poisoned its context), then reload the active CRT pack.
+async function rebuildSessionAfterGpuFailure() {
+  if (state.workerMode) {
+    // Build first, swap second — the worker only replaces its session
+    // after create_offscreen succeeds (see preview-worker.js __rebuild).
+    try {
+      const canvas = $("ntscrt-canvas");
+      await state.session.__rebuild(
+        Math.max(1, canvas?.width || 960),
+        Math.max(1, canvas?.height || 720),
+      );
+      return await finishSessionRebuild();
+    } catch {
+      return false;
+    }
+  }
+  const wasmMod = state.wasm;
+  if (!wasmMod?.NtScrtSession) return false;
+  // Build first, swap second: if create() throws we keep the old session so
+  // the app keeps erroring visibly instead of going silently dead on null.
+  const fresh = gateSession(await wasmMod.NtScrtSession.create("ntscrt-canvas"));
+  state.session = fresh;
+  return await finishSessionRebuild();
 }
 
 function availableShaderIds() {
@@ -791,7 +927,7 @@ async function ensureShaderLoaded(id, opts = {}) {
   }
   if (!state.session || state.sessionPoisoned || state.exporting) return false;
   try {
-    if (state.session.loaded_shader_id() === id) return true;
+    if ((await state.session.loaded_shader_id()) === id) return true;
   } catch (err) {
     recordSessionFailure("loaded_shader_id", err);
     showError("Runtime Poisoned", formatPoisonBanner(String(err)));
@@ -827,7 +963,7 @@ async function ensureShaderLoaded(id, opts = {}) {
     }
     state.currentStep = `load_shader_pack(${id})`;
     state.lastConsolePanic = null;
-    const metaJson = state.session.load_shader_pack(id, bytes);
+    const metaJson = await state.session.load_shader_pack(id, bytes);
     state.shaderParamsMeta[id] = JSON.parse(metaJson);
     state.lastShaderError = null;
     state.loadingShader = null;
@@ -1430,7 +1566,7 @@ function renderNtscTab(root) {
   meterSpan.id = "ntsc-debug-meter";
   dbg.appendChild(meterSpan);
   root.appendChild(dbg);
-  updateChromaMeter();
+  void updateChromaMeter();
 
   root.appendChild(
     el("div", { class: "ctrl ctrl-row" }, [
@@ -1449,7 +1585,7 @@ function renderNtscTab(root) {
   root.appendChild(bisectOut);
 }
 
-function updateChromaMeter() {
+async function updateChromaMeter() {
   const el = document.getElementById("ntsc-debug-meter");
   if (!el || !state.session) return;
   // Debug readout — 4 Hz is plenty and saves two wasm calls + a DOM write
@@ -1459,11 +1595,12 @@ function updateChromaMeter() {
   state._lastChromaUiAt = now;
   try {
     const parts = [];
-    const v = state.session.ntsc_chroma_meter?.();
+    const v = await state.session.ntsc_chroma_meter?.();
     if (typeof v === "number" && v >= 0) parts.push(`out-chroma=${v.toFixed(1)}`);
-    const p = typeof state.session.ntsc_chroma_probes === "function"
-      ? state.session.ntsc_chroma_probes()
-      : null;
+    const p =
+      typeof state.session.ntsc_chroma_probes === "function"
+        ? await state.session.ntsc_chroma_probes()
+        : null;
     if (p && p.length === 2 && p[0] >= 0) {
       parts.push(`iq-read=${p[0].toFixed(1)}`, `iq-effect=${p[1].toFixed(1)}`);
     }
@@ -1484,7 +1621,7 @@ function runNtscBisect() {
       await new Promise((r) => setTimeout(r, 40));
     }
     try {
-      const json = state.session.ntsc_bisect(
+      const json = await state.session.ntsc_bisect(
         JSON.stringify(state.config.ntsc.settings),
         Number(state.config.frame ?? 0)
       );
@@ -3103,11 +3240,31 @@ async function boot() {
     const safeNoCrt = qp.get("nocrt") === "1";
 
     setLoading(true, "Initializing graphics & NTSCRT pipelines (WebGPU or WebGL2 + CPU)...");
-    state.currentStep = "NtScrtSession.create";
-    // Gate every session call: wasm-bindgen holds the borrow across async
-    // awaits, so unguarded re-entry throws "recursive use of an object...".
-    state.session = gateSession(await wasmMod.NtScrtSession.create("ntscrt-canvas"));
-    state.adapterInfo = JSON.parse(state.session.adapter_info_json());
+    // Prefer the ntsc-rs-web architecture: the engine lives in a worker
+    // (renders + CRT off the main thread) and presents via the CPU-mirror
+    // path. Fall back to the classic main-thread session where module
+    // workers / OffscreenCanvas are unavailable or worker init fails.
+    if (typeof Worker !== "undefined" && typeof OffscreenCanvas !== "undefined") {
+      try {
+        state.currentStep = "preview worker init";
+        state.session = await createWorkerSession();
+      } catch (err) {
+        console.warn("preview worker unavailable, using main-thread session:", err);
+        state.workerMode = false;
+        state._previewWorker = null;
+      }
+    }
+    if (!state.session) {
+      // Gate every session call: wasm-bindgen holds the borrow across async
+      // awaits, so unguarded re-entry throws "recursive use of an object...".
+      state.currentStep = "NtScrtSession.create";
+      state.session = gateSession(await wasmMod.NtScrtSession.create("ntscrt-canvas"));
+    }
+    state.adapterInfo = JSON.parse(await state.session.adapter_info_json());
+    // bindEvents() ran before the session existed and left the GPU canvas
+    // visible — re-apply now that the present path is known (worker mode
+    // flips to the mirror canvas here; idempotent on the fallback path).
+    applyPresentModeUI();
 
     // Pick default shader AFTER adapter mode is known (lightest real shader on WebGL2).
     if (safeNoCrt) {
