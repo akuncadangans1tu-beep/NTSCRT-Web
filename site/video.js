@@ -14,6 +14,7 @@ import {
 } from "./vendor/mp4-muxer.mjs";
 import { GIFEncoder, applyPalette, quantize } from "./vendor/gifenc.mjs";
 import { applyEval } from "./timeline.js";
+import { getExportPool } from "./export-pool.js";
 
 export function formatTime(seconds) {
   const s = Math.max(0, Number.isFinite(seconds) ? seconds : 0);
@@ -403,6 +404,115 @@ async function encodeAudioIntoMuxer(audioClip, codec, muxer, signal) {
 }
 
 /**
+ * Pooled per-frame renderer for the offline exporters: spreads NTSCRT work
+ * across a worker pool (ntsc-rs-web-style — one NtScrtSession per CPU core
+ * on a private OffscreenCanvas) when available, otherwise runs the exact
+ * main-thread path on the preview session. Worker failures fall back to the
+ * main-thread session per frame (the rgba buffer is cloned, not transferred,
+ * so it survives a dead worker).
+ */
+async function createFrameProcessor({ session, signal }) {
+  const direct = async (frame, cfgJson) => {
+    session.set_source_rgba(frame.width, frame.height, frame.rgba);
+    return await session.export_rgba(cfgJson, 0);
+  };
+  let pool = null;
+  try {
+    pool = await getExportPool();
+  } catch {
+    pool = null;
+  }
+  if (!pool || pool.size < 1) {
+    return {
+      poolSize: 1,
+      process: (frame, cfgJson) => raceAbort(direct(frame, cfgJson), signal),
+    };
+  }
+  return {
+    poolSize: pool.size,
+    process: async (frame, cfgJson) => {
+      try {
+        return await pool.render(frame, cfgJson);
+      } catch (err) {
+        if (signal?.aborted) throw err;
+        return await direct(frame, cfgJson);
+      }
+    },
+  };
+}
+
+/**
+ * Ordered render window shared by both offline exporters: launches grab+config
+ * jobs for frames 0..N (the seek chain stays strictly ordered on the single
+ * video element; rendering spreads across the worker pool) and hands results
+ * back strictly in frame order for the encoder. Job failures are latched and
+ * rethrown by fill()/take() — never as unhandled rejections.
+ */
+function createOrderedRenderer({
+  seekGrab,
+  totalFrames,
+  fps,
+  renderConfigBase,
+  configAt,
+  processor,
+  signal,
+}) {
+  const inflight = new Map();
+  let grabChain = Promise.resolve();
+  let grabIdx = 0;
+  let failure = null;
+  const launch = (idx) => {
+    // The chain covers ONLY seek+grab (one video element — seeks must stay
+    // serial and ordered). Rendering runs outside the chain so frame i's
+    // worker job overlaps grab i+1 AND the other workers' jobs.
+    const grabbed = grabChain.then(async () => {
+      if (signal?.aborted) throw new DOMException("Export cancelled", "AbortError");
+      if (failure) throw failure;
+      return await seekGrab(idx);
+    });
+    grabChain = grabbed.then(
+      () => {},
+      () => {},
+    );
+    const job = grabbed.then(async (cur) => {
+      if (!cur.frame) throw new Error(`Failed reading frame ${idx + 1} from video.`);
+      const normT = totalFrames > 1 ? idx / (totalFrames - 1) : 0;
+      const frameCfg = applyEval(
+        {
+          ...renderConfigBase,
+          frame: Math.round(cur.tt * fps),
+          compare_split: -1,
+          glitch: {
+            ...renderConfigBase.glitch,
+            time: cur.tt,
+          },
+        },
+        configAt ? configAt(normT) : null,
+      );
+      return await raceAbort(processor.process(cur.frame, JSON.stringify(frameCfg)), signal);
+    });
+    job.catch((err) => {
+      failure = failure || err;
+    });
+    return job;
+  };
+  return {
+    fill(windowSize) {
+      while (inflight.size < windowSize && grabIdx < totalFrames && !failure) {
+        const idx = grabIdx++;
+        inflight.set(idx, launch(idx));
+      }
+    },
+    async take(idx) {
+      if (failure) throw failure;
+      const out = await inflight.get(idx);
+      inflight.delete(idx);
+      return out;
+    },
+  };
+}
+
+/**
  * Deterministic offline frame-by-frame export through the real NtScrtSession.
  * Every single frame is seeked, extracted, processed through NTSCRT, and encoded
  * at exact constant FPS — zero dropped frames even on CPU compatibility mode.
@@ -448,6 +558,9 @@ export async function exportVideoOffline({
   let chosenCodec = "";
 
   const startMs = performance.now();
+  // Kick off worker-pool startup (wasm compile + worker/session init) NOW so
+  // it overlaps the audio decode below; awaited just before the frame loop.
+  const processorP = createFrameProcessor({ session, signal });
 
   try {
     // Decode audio up front (only if requested & supported).
@@ -472,10 +585,10 @@ export async function exportVideoOffline({
     const keyframeEvery = Math.max(1, Math.round(fps * 2));
     let lastYieldMs = performance.now();
 
-    // One-frame lookahead: seek+grab of frame i+1 overlaps the render+encode
-    // of frame i (the video element idles while export_rgba runs), hiding
-    // most of the per-frame seek latency — the dominant export cost on
-    // mobile. Only one seekGrab is ever in flight; it never rejects.
+    // Parallel render window (ntsc-rs-web-style): seek+grab of frames
+    // i+1..i+N overlaps rendering on the worker pool — seeks stay strictly
+    // ordered on one chain (a single video element), results are consumed
+    // strictly in frame order for the encoder.
     const seekGrab = async (idx) => {
       const tt = inTime + idx / fps;
       try {
@@ -485,34 +598,24 @@ export async function exportVideoOffline({
         return { tt, frame: null };
       }
     };
-    let pendingSeek = null;
+    const processor = await processorP;
+    const windowSize = processor.poolSize + 1;
+    const renderer = createOrderedRenderer({
+      seekGrab,
+      totalFrames,
+      fps,
+      renderConfigBase,
+      configAt,
+      processor,
+      signal,
+    });
 
     for (let i = 0; i < totalFrames; i++) {
       if (signal?.aborted) throw new DOMException("Export cancelled", "AbortError");
       if (videoEncodeErr) throw videoEncodeErr;
 
-      const cur = pendingSeek ? await pendingSeek : await seekGrab(i);
-      // Kick off the next seek NOW so it runs during this frame's work.
-      pendingSeek = i + 1 < totalFrames ? seekGrab(i + 1) : null;
-      const t = cur.tt;
-      const srcFrame = cur.frame;
-      if (!srcFrame) throw new Error(`Failed reading frame ${i + 1} from video.`);
-
-      session.set_source_rgba(srcFrame.width, srcFrame.height, srcFrame.rgba);
-      const normT = totalFrames > 1 ? i / (totalFrames - 1) : 0;
-      const frameCfg = applyEval(
-        {
-          ...renderConfigBase,
-          frame: Math.round(t * fps),
-          compare_split: -1,
-          glitch: {
-            ...renderConfigBase.glitch,
-            time: t,
-          },
-        },
-        configAt ? configAt(normT) : null,
-      );
-      const out = await raceAbort(session.export_rgba(JSON.stringify(frameCfg), 0), signal);
+      renderer.fill(windowSize);
+      const out = await renderer.take(i);
 
       // Lazily configure muxer + encoder from the real first processed frame size (even dims required).
       if (!encoder) {
@@ -819,8 +922,9 @@ export async function exportGifOffline({
     return cnt ? sum / (cnt * 3) : 0;
   };
 
-  // One-frame lookahead (see exportVideoOffline): overlap seek+grab of the
-  // next frame with this frame's render/quantize/write. Never rejects.
+  // Parallel render window (see exportVideoOffline): ordered seek chain on
+  // one video element, rendering spread across the worker pool, results
+  // consumed strictly in frame order for the GIF writer.
   const seekGrab = async (idx) => {
     const tt = inTime + idx / fps;
     try {
@@ -830,33 +934,24 @@ export async function exportGifOffline({
       return { tt, frame: null };
     }
   };
-  let pendingSeek = null;
+  const processor = await createFrameProcessor({ session, signal });
+  const windowSize = processor.poolSize + 1;
+  const renderer = createOrderedRenderer({
+    seekGrab,
+    totalFrames,
+    fps,
+    renderConfigBase,
+    configAt,
+    processor,
+    signal,
+  });
 
   try {
     for (let i = 0; i < totalFrames; i++) {
       if (signal?.aborted) throw new DOMException("Export cancelled", "AbortError");
 
-      const cur = pendingSeek ? await pendingSeek : await seekGrab(i);
-      pendingSeek = i + 1 < totalFrames ? seekGrab(i + 1) : null;
-      const t = cur.tt;
-      const srcFrame = cur.frame;
-      if (!srcFrame) throw new Error(`Failed reading frame ${i + 1} from video.`);
-
-      session.set_source_rgba(srcFrame.width, srcFrame.height, srcFrame.rgba);
-      const normT = totalFrames > 1 ? i / (totalFrames - 1) : 0;
-      const frameCfg = applyEval(
-        {
-          ...renderConfigBase,
-          frame: Math.round(t * fps),
-          compare_split: -1,
-          glitch: {
-            ...renderConfigBase.glitch,
-            time: t,
-          },
-        },
-        configAt ? configAt(normT) : null,
-      );
-      const out = await raceAbort(session.export_rgba(JSON.stringify(frameCfg), 0), signal);
+      renderer.fill(windowSize);
+      const out = await renderer.take(i);
       encodedWidth = out.width;
       encodedHeight = out.height;
       if (ratio) {

@@ -36,6 +36,17 @@ impl NtScrtSession {
         Ok(NtScrtSession { engine })
     }
 
+    /// Document-free session factory for export workers: builds a private
+    /// `OffscreenCanvas` (WebGPU, WebGL2 fallback) instead of looking up a
+    /// `<canvas>` — no window/document, so it runs inside a DedicatedWorker
+    /// (ntsc-rs-web-style parallel frame export).
+    pub async fn create_offscreen(width: u32, height: u32) -> Result<NtScrtSession, JsValue> {
+        let engine = WebEngine::init_offscreen(width, height)
+            .await
+            .map_err(|e| JsValue::from_str(&format!("{e:#}")))?;
+        Ok(NtScrtSession { engine })
+    }
+
     pub fn adapter_info_json(&self) -> Result<String, JsValue> {
         serde_json::to_string(self.engine.adapter_info())
             .map_err(|e| JsValue::from_str(&e.to_string()))
