@@ -24,6 +24,15 @@ import {
 import { EASINGS, applyEval, evaluateTimeline } from "./timeline.js";
 import { gateSession, sessionBusy, setSessionFlushHandler } from "./session-gate.js";
 
+// Offline shell (works like ntsc-rs-web's Workbox PWA): sw.js precaches
+// the app + wasm on install and serves stale-while-revalidate afterwards,
+// so the site keeps opening without a network after the first visit.
+if ("serviceWorker" in navigator) {
+  window.addEventListener("load", () => {
+    navigator.serviceWorker.register("./sw.js").catch(() => {});
+  });
+}
+
 const $ = (id) => document.getElementById(id);
 
 const state = {
@@ -311,7 +320,12 @@ function syncCanvasSize() {
   if (!state.session) return;
   const stage = $("canvas-stage");
   const canvas = $("ntscrt-canvas");
-  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  // While an NTSC/Digital slider is dragged, drop the DPR multiplier: the
+  // CRT pass, blit, present, and mirror readback then run at a quarter of
+  // the pixels, which is what keeps the preview live on weak GPUs (the
+  // pointer-up settle render restores full sharpness in the same pass as
+  // the full-quality stage).
+  const dpr = Math.min(window.devicePixelRatio || 1, state.stageDragging ? 1 : 2);
   const w = Math.max(1, Math.round(stage.clientWidth * dpr));
   const h = Math.max(1, Math.round(stage.clientHeight * dpr));
   if (canvas.width !== w || canvas.height !== h) {
@@ -511,6 +525,8 @@ const CPU_STAGE_SLIDER = 'input[type="range"][data-stage="cpu"]';
 function endStageDrag() {
   if (!state.stageDragging) return;
   state.stageDragging = false;
+  // Restore full device-pixel-ratio on the settle render.
+  state._stageDirty = true;
   if (state._stageCapUsed) {
     state._stageCapUsed = false;
     scheduleRender();
@@ -521,7 +537,11 @@ document.addEventListener(
   "pointerdown",
   (e) => {
     const t = e.target;
-    if (t && t.matches && t.matches(CPU_STAGE_SLIDER)) state.stageDragging = true;
+    if (t && t.matches && t.matches(CPU_STAGE_SLIDER)) {
+      state.stageDragging = true;
+      // Re-sync the canvas at drag DPR on the next render.
+      state._stageDirty = true;
+    }
   },
   true,
 );
@@ -631,7 +651,9 @@ async function renderNow(opts = {}) {
     state.croppedSize = { width: stats.cropped_width, height: stats.cropped_height };
     clearError();
     state._gpuSessionRebuilt = false;
-    updatePipelineStrip(stats);
+    // Skip the per-render DOM write while a slider drag owns the thread —
+    // the settle render repaints the strip with final numbers anyway.
+    if (!state.stageDragging) updatePipelineStrip(stats);
     // Present-health tracking for auto mode.
     if (attemptGpu) {
       requestAnimationFrame(() => {
