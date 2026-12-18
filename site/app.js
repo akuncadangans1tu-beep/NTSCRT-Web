@@ -87,6 +87,9 @@ const state = {
   _gpuHealthy: true,
   _gpuMisses: 0,
   _gpuRetry: false,
+  // Canvas-vs-stage sync: ResizeObserver marks this dirty so renders don't
+  // force a layout read (clientWidth) every frame.
+  _stageDirty: true,
 };
 
 // After deferred session calls (set_source_rgba, resize, force_reconfigure,
@@ -272,6 +275,11 @@ function updatePipelineStrip(stats) {
   }
   if (stats) {
     state.lastStats = stats;
+    // CPU ms / render count change every frame — repaint the stats text at
+    // 4 Hz instead of per-frame (state.lastStats above stays fresh).
+    const now = performance.now();
+    if (now - (state._lastStatsUiAt || 0) < 250) return;
+    state._lastStatsUiAt = now;
     const dimsText = `${stats.source_width}×${stats.source_height} → ${stats.input_width}×${stats.input_height} → ${stats.render_width}×${stats.render_height} (${stats.render_multiple}×)`;
     if (state._lastDimsText !== dimsText) {
       state._lastDimsText = dimsText;
@@ -412,9 +420,15 @@ async function renderMirrorFrame(payload) {
     canvas.width = w;
     canvas.height = h;
   }
-  const clamped = new Uint8ClampedArray(bytes.length);
-  clamped.set(bytes);
-  canvas.getContext("2d").putImageData(new ImageData(clamped, w, h), 0, 0);
+  // View the returned bytes directly — no full-frame copy (the old
+  // clamped.set() copied every mirror frame a second time). putImageData
+  // below is synchronous, so the wasm buffer can't be recycled mid-use.
+  const clamped =
+    bytes instanceof Uint8Array
+      ? new Uint8ClampedArray(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+      : new Uint8ClampedArray(bytes);
+  const ctx = state._mirrorCtx || (state._mirrorCtx = canvas.getContext("2d"));
+  ctx.putImageData(new ImageData(clamped, w, h), 0, 0);
   return statsJson;
 }
 
@@ -479,7 +493,10 @@ async function renderNow(opts = {}) {
       return;
     }
   }
-  syncCanvasSize();
+  if (state._stageDirty) {
+    state._stageDirty = false;
+    syncCanvasSize();
+  }
   // Screen Loop (stills only): film the scene first — this rebuilds the
   // tunnel when a knob, the look, the size, or the source changed, then
   // sets the camera's picture as the pipeline's source.
@@ -1274,6 +1291,11 @@ function renderNtscTab(root) {
 function updateChromaMeter() {
   const el = document.getElementById("ntsc-debug-meter");
   if (!el || !state.session) return;
+  // Debug readout — 4 Hz is plenty and saves two wasm calls + a DOM write
+  // on every video frame.
+  const now = performance.now();
+  if (now - (state._lastChromaUiAt || 0) < 250) return;
+  state._lastChromaUiAt = now;
   try {
     const parts = [];
     const v = state.session.ntsc_chroma_meter?.();
@@ -2819,6 +2841,15 @@ function bindEvents() {
   });
   window.addEventListener("pointerup", () => { dragging = false; });
 
+  // Stage size can change without a window resize (layout shifts, zoom,
+  // DPR changes) — mark the canvas sync dirty instead of reading layout
+  // on every render; the next render applies it.
+  if (typeof ResizeObserver !== "undefined") {
+    new ResizeObserver(() => {
+      state._stageDirty = true;
+      scheduleRender();
+    }).observe($("canvas-stage"));
+  }
   window.addEventListener("resize", () => {
     syncCanvasSize();
     scheduleRender();
