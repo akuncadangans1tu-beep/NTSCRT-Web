@@ -63,6 +63,14 @@ pub struct RenderConfig {
     pub glitch: Option<GlitchConfig>,
     pub shader: Option<ShaderConfig>,
     pub howl: Option<HowlConfig>,
+    /// Interactive preview cap: longest edge (px) of the image fed to the
+    /// CPU stage (Crop → Digital → NTSC). The JS UI sets it only while an
+    /// NTSC/Digital slider is dragged, so a 1920px source does not re-run
+    /// the full YIQ/codec pass on every tick; pointer-up settles back to
+    /// full quality in one render. 0/absent = full resolution, and exports
+    /// are guarded out via `want_cpu_out`.
+    #[serde(default)]
+    pub stage_cap: Option<u32>,
 }
 
 /// Screen Loop (Howlaround): the feedback pass's knobs and still length.
@@ -169,6 +177,10 @@ struct PreparedKey {
     digital_json: String,
     ntsc_json: Option<String>,
     frame: usize,
+    /// Effective interactive stage cap (0 = full resolution). A capped
+    /// drag preview and an uncapped export of the same source must not
+    /// share a prepared entry.
+    stage_cap: u32,
 }
 
 struct PreparedTextures {
@@ -2125,6 +2137,7 @@ impl WebEngine {
             digital_json,
             ntsc_json: ntsc_json.clone(),
             frame: if ntsc_json.is_some() || digital.is_some() { frame } else { 0 },
+            stage_cap: if want_cpu_out { 0 } else { cfg.stage_cap.unwrap_or(0) },
         };
 
         let mut active_stages: Vec<String> = Vec::new();
@@ -2180,6 +2193,22 @@ impl WebEngine {
                             None => src_ref.clone(),
                         }
                     };
+                    // Interactive preview cap (RenderConfig::stage_cap): the
+                    // Digital + NTSC stage runs at this image's resolution, so
+                    // a 1920px source would re-run the whole YIQ pipeline on
+                    // every slider tick. JS sets the cap only while an
+                    // NTSC/Digital slider is dragged; exports never see it
+                    // (want_cpu_out guard) and pointer-up re-renders full
+                    // quality via the key's stage_cap field.
+                    if let Some(cap) = cfg.stage_cap.filter(|&c| c > 0 && !want_cpu_out) {
+                        let (mw, mh) = (processed_img.width, processed_img.height);
+                        if mw > cap || mh > cap {
+                            let k = f64::from(cap) / f64::from(mw.max(mh));
+                            let nw = (((mw as f64 * k) as u32).max(2)) & !1;
+                            let nh = (((mh as f64 * k) as u32).max(2)) & !1;
+                            processed_img = cpu_compute::downscale_area(&processed_img, nw, nh);
+                        }
+                    }
                     let cropped_size = (processed_img.width, processed_img.height);
                     let pre_cropped_tex = if need_compare && has_cpu_effect {
                         Some(upload_rgba_into(
@@ -2210,10 +2239,14 @@ impl WebEngine {
                         // feeding the stage change identity: JS calls
                         // reset_digital_state() on a new asset, and a crop
                         // pan/zoom/ratio change shows up as a new crop_key.
+                        // The interactive stage cap (slider drag) swaps the
+                        // input resolution too — a codec stream cannot span
+                        // two sizes — so it joins the key.
                         // Per-frame video uploads keep the stream alive.
-                        if self.digital_crop_key != key.crop_key {
+                        let digital_input_key = format!("{}@{}", key.crop_key, key.stage_cap);
+                        if self.digital_crop_key != digital_input_key {
                             self.digital_renderer = DigitalVideoRenderer::new();
-                            self.digital_crop_key = key.crop_key.clone();
+                            self.digital_crop_key = digital_input_key;
                         }
                         // Upstream sends re-runs longer than 6 captures to a background
                         // thread (DIGITAL_BACKGROUND_ABOVE); wasm has none, so cap the
