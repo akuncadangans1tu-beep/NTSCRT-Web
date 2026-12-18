@@ -87,12 +87,14 @@ git push -u origin main
   edge frame — if it is visible, the surface is presenting. Open **Info** and
   check *Renders* (must tick up), *Surface Fails*, *GPU Errors*, *Canvas
   Size*, and *Alpha Mode* to pinpoint a display-chain issue.
-- **Teal edge frame never appears (GPU canvas not compositing):** flip the
-  pill at the top-right of the preview stage from **GPU canvas** to
-  **CPU mirror**. The mirror runs the identical pipeline + blit and reads the
-  pixels back into a 2D canvas, bypassing the WebGPU/WebGL swapchain entirely
-  (slower preview, full feature parity including Compare). The choice is
-  remembered in localStorage.
+- **Teal edge frame never appears (GPU canvas not compositing):** the app
+  detects this automatically — it probes the canvas corner (which the blit
+  always paints teal) after each render and, after three consecutive misses,
+  switches to the **CPU mirror** on its own: the identical pipeline + blit
+  read back into a 2D canvas, bypassing the WebGPU/WebGL swapchain entirely
+  (slower preview, full feature parity including Compare). Returning to the
+  tab retries the GPU canvas once, silently. Manual override lives in
+  **Info → Present** (cycle: Auto → GPU canvas → CPU mirror).
 
 ## Performance notes
 

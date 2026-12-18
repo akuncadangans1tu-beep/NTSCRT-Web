@@ -271,24 +271,6 @@ html, body {
   touch-action: none;
 }
 
-/* Present-mode pill (top-right of the stage): flips GPU canvas ⇄ CPU mirror. */
-.present-toggle {
-  position: absolute;
-  top: 8px;
-  right: 8px;
-  z-index: 5;
-  background: rgba(12, 12, 14, 0.72);
-  border: 1px solid rgba(88, 180, 176, 0.55);
-  color: #bfe4e2;
-  letter-spacing: 0.02em;
-}
-
-.present-toggle.active {
-  background: rgba(88, 180, 176, 0.22);
-  border-color: var(--teal);
-  color: #dff5f3;
-}
-
 /* Compare split */
 .compare-line {
   position: absolute;
