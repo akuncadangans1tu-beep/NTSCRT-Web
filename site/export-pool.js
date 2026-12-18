@@ -31,8 +31,11 @@ async function createPool() {
   // hardwareConcurrency, capped — and never above the device's memory class:
   // every worker holds its own wasm instance + GPU device, which can push
   // low-RAM phones (2-3 GB) into GPU-process OOM / device-lost.
+  // ntsc-rs-web sizes its (GPU-free) effect pool at hardwareConcurrency
+  // unconditionally; our workers are heavier, so phones keep the strict
+  // memory tiers while 5 GB+ devices get six workers (was four).
   const mem = Number(navigator.deviceMemory) || 4;
-  const memCap = mem <= 2 ? 1 : mem <= 4 ? 2 : 4;
+  const memCap = mem <= 2 ? 1 : mem <= 4 ? 2 : 6;
   const size = Math.max(1, Math.min(Number(navigator.hardwareConcurrency) || 2, memCap));
   const workers = [];
   const ready = [];

@@ -32,6 +32,7 @@ const SHELL = [
   "video.js",
   "timeline.js",
   "sample.js",
+  "preview-worker.js",
   "styles.css",
   "manifest.webmanifest",
   "icon-192.png",
