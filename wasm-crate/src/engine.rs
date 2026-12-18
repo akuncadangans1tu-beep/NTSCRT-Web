@@ -403,10 +403,11 @@ fn now_ms() -> f64 {
 }
 
 fn has_webgpu_api() -> bool {
-    let Some(win) = web_sys::window() else {
-        return false;
-    };
-    let nav = js_sys::Reflect::get(&win, &"navigator".into()).unwrap_or_default();
+    // js_sys::global() is the Window on the main thread and the
+    // WorkerGlobalScope inside a worker — web_sys::window() is None there,
+    // which would silently skip the WebGPU attempt in export workers.
+    let global = js_sys::global();
+    let nav = js_sys::Reflect::get(&global, &"navigator".into()).unwrap_or_default();
     if nav.is_undefined() || nav.is_null() {
         return false;
     }
@@ -699,6 +700,86 @@ async fn init_webgl2(
     Ok((surface, adapter, (width, height)))
 }
 
+/// Worker-safe WebGPU probe: same adapter dance as `try_init_webgpu` but on a
+/// private `OffscreenCanvas` — no window/document, so it runs in a worker.
+async fn try_init_webgpu_offscreen(
+    canvas: web_sys::OffscreenCanvas,
+) -> std::result::Result<
+    (wgpu::Surface<'static>, wgpu::Adapter, (u32, u32), &'static str, Option<String>),
+    String,
+> {
+    let width = canvas.width().max(1);
+    let height = canvas.height().max(1);
+
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+        backends: wgpu::Backends::BROWSER_WEBGPU,
+        ..wgpu::InstanceDescriptor::new_without_display_handle()
+    });
+    let surface = instance
+        .create_surface(wgpu::SurfaceTarget::OffscreenCanvas(canvas))
+        .map_err(|e| format!("create_surface(WebGPU offscreen): {e:?}"))?;
+
+    match instance
+        .request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            compatible_surface: Some(&surface),
+            force_fallback_adapter: false,
+            apply_limit_buckets: false,
+        })
+        .await
+    {
+        Ok(adapter) => Ok((surface, adapter, (width, height), "webgpu", None)),
+        Err(first_err) => {
+            let adapter = instance
+                .request_adapter(&wgpu::RequestAdapterOptions {
+                    power_preference: wgpu::PowerPreference::LowPower,
+                    compatible_surface: Some(&surface),
+                    force_fallback_adapter: true,
+                    apply_limit_buckets: false,
+                })
+                .await
+                .map_err(|fallback_err| {
+                    format!("hardware WebGPU: {first_err:?}; software fallback: {fallback_err:?}")
+                })?;
+            Ok((
+                surface,
+                adapter,
+                (width, height),
+                "webgpu-software",
+                Some(format!(
+                    "Hardware WebGPU unavailable ({first_err:?}); using software WebGPU."
+                )),
+            ))
+        }
+    }
+}
+
+/// Worker-safe WebGL2 fallback (mirror of `init_webgl2` for OffscreenCanvas).
+async fn init_webgl2_offscreen(
+    canvas: web_sys::OffscreenCanvas,
+) -> Result<(wgpu::Surface<'static>, wgpu::Adapter, (u32, u32))> {
+    let width = canvas.width().max(1);
+    let height = canvas.height().max(1);
+
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+        backends: wgpu::Backends::GL,
+        ..wgpu::InstanceDescriptor::new_without_display_handle()
+    });
+    let surface = instance
+        .create_surface(wgpu::SurfaceTarget::OffscreenCanvas(canvas))
+        .map_err(|e| anyhow!("create_surface(WebGL2 offscreen): {e:?}"))?;
+    let adapter = instance
+        .request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::LowPower,
+            compatible_surface: Some(&surface),
+            force_fallback_adapter: false,
+            apply_limit_buckets: false,
+        })
+        .await
+        .map_err(|e| anyhow!("WebGL2 adapter unavailable: {e:?}"))?;
+    Ok((surface, adapter, (width, height)))
+}
+
 impl WebEngine {
     pub async fn init(canvas_id: &str) -> Result<Self> {
         let window = web_sys::window().ok_or_else(|| anyhow!("no browser window"))?;
@@ -734,6 +815,28 @@ impl WebEngine {
                 }
             };
 
+        Self::finish_init(
+            backend_kind,
+            surface,
+            adapter,
+            (width, height),
+            mode,
+            fallback_reason,
+        )
+        .await
+    }
+
+    /// Shared tail of `init` / `init_offscreen`: device limits → device →
+    /// surface configure → compute/blit pipelines → `Self`. Canvas- and
+    /// DOM-free — the surface already owns whatever canvas it came from.
+    async fn finish_init(
+        backend_kind: BackendKind,
+        surface: wgpu::Surface<'static>,
+        adapter: wgpu::Adapter,
+        (width, height): (u32, u32),
+        mode: &'static str,
+        fallback_reason: Option<String>,
+    ) -> Result<Self> {
         let al = adapter.limits();
         let limits = match backend_kind {
             BackendKind::WebGpu => {
@@ -1003,6 +1106,46 @@ impl WebEngine {
             last_ntsc_probes: [-1.0, -1.0],
             prepare_tick: 0,
         })
+    }
+
+    /// Document-free init for export workers: a private `OffscreenCanvas`
+    /// (WebGPU, falling back to WebGL2 on a fresh canvas) — no window or
+    /// document required, so it runs inside a DedicatedWorker the way
+    /// ntsc-rs-web runs its effect-worker pool.
+    pub async fn init_offscreen(width: u32, height: u32) -> Result<Self> {
+        let (w, h) = (width.max(1), height.max(1));
+        let mut webgpu_err = "navigator.gpu is unavailable in this browser".to_string();
+        if has_webgpu_api() {
+            match try_init_webgpu_offscreen(web_sys::OffscreenCanvas::new(w, h)).await {
+                Ok((surface, adapter, size, mode, reason)) => {
+                    return Self::finish_init(BackendKind::WebGpu, surface, adapter, size, mode, reason)
+                        .await;
+                }
+                Err(err) => {
+                    webgpu_err = err;
+                    web_sys::console::warn_1(&wasm_bindgen::JsValue::from_str(&format!(
+                        "[ntscrt-web] worker WebGPU unavailable ({webgpu_err}); falling back to WebGL2."
+                    )));
+                }
+            }
+        }
+        // Fresh canvas for the fallback: a failed WebGPU attempt can leave the
+        // first canvas poisoned for getContext("webgl2") — the same reason the
+        // on-screen path swaps in a clone.
+        let (surface, adapter, size) = init_webgl2_offscreen(web_sys::OffscreenCanvas::new(w, h))
+            .await
+            .map_err(|gl_err| anyhow!("worker WebGL2 could not start: {gl_err:#}"))?;
+        Self::finish_init(
+            BackendKind::WebGl2Compat,
+            surface,
+            adapter,
+            size,
+            "webgl2-compat",
+            Some(format!(
+                "WebGPU unavailable ({webgpu_err}); running real NTSCRT in WebGL2 + CPU compatibility mode."
+            )),
+        )
+        .await
     }
 
     pub fn adapter_info(&self) -> &AdapterInfoSummary {
