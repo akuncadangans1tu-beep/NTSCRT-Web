@@ -22,6 +22,7 @@ import {
   shaderSections,
 } from "./param-ui.js";
 import { EASINGS, applyEval, evaluateTimeline } from "./timeline.js";
+import { gateSession, sessionBusy, setSessionFlushHandler } from "./session-gate.js";
 
 const $ = (id) => document.getElementById(id);
 
@@ -78,6 +79,11 @@ const state = {
     }
   })(),
 };
+
+// After deferred session calls (set_source_rgba, resize, force_reconfigure,
+// …) flush once no async wasm call holds the borrow, re-render so the
+// preview reflects them.
+setSessionFlushHandler(() => scheduleRender());
 
 // Capture Rust panic / WebGL2 / unhandled errors into `lastConsolePanic` so the
 // UI banner shows the exact panic belonging to the step that actually trapped
@@ -367,6 +373,13 @@ async function renderNow(opts = {}) {
   if (!state.session || !state.config || state.sessionPoisoned || (state.exporting && !allowDuringExport)) return;
   // The Screen Loop step awaits WASM — never let two renders overlap.
   if (state.renderNowBusy) return;
+  if (sessionBusy()) {
+    // A wasm async method (mirror readback / export / Screen Loop) holds the
+    // session borrow — retry shortly instead of tripping wasm-bindgen's
+    // re-entrancy guard ("recursive use of an object...").
+    setTimeout(scheduleRender, 8);
+    return;
+  }
   state.renderNowBusy = true;
   try {
   // Wait briefly if the requested CRT shader pack is still downloading/compiling.
@@ -409,6 +422,12 @@ async function renderNow(opts = {}) {
   }
   try {
     state.currentStep = `render(${state.config.shader.enabled ? state.config.shader.preset : "nocrt"})`;
+    if (sessionBusy()) {
+      // An export / Screen Loop call grabbed the borrow during our earlier
+      // await — retry rather than re-enter the wasm object.
+      setTimeout(scheduleRender, 8);
+      return;
+    }
     const payload = JSON.stringify(buildRenderPayload());
     const useMirror =
       state.presentMode === "cpu" && typeof state.session.render_mirror === "function";
@@ -476,6 +495,14 @@ function pickShaderFallbackOrder(excludeId) {
 async function ensureShaderLoaded(id, opts = {}) {
   const { allowCompatFallback = false, silentError = false } = opts;
   if (!id || !state.session || state.sessionPoisoned || state.exporting) return false;
+  // The wasm session borrow may be held by a mirror readback / export /
+  // Screen Loop frame — wait it out rather than tripping wasm-bindgen's
+  // re-entrancy guard on loaded_shader_id.
+  let busyWaits = 0;
+  while (sessionBusy() && busyWaits++ < 250) {
+    await new Promise((r) => setTimeout(r, 40));
+  }
+  if (!state.session || state.sessionPoisoned || state.exporting) return false;
   try {
     if (state.session.loaded_shader_id() === id) return true;
   } catch (err) {
@@ -502,6 +529,10 @@ async function ensureShaderLoaded(id, opts = {}) {
       if (!resp.ok) throw new Error(`HTTP ${resp.status} loading ${entry.file}`);
       bytes = new Uint8Array(await resp.arrayBuffer());
       state.shaderPacksCache[id] = bytes;
+    }
+    busyWaits = 0;
+    while (sessionBusy() && busyWaits++ < 250) {
+      await new Promise((r) => setTimeout(r, 40));
     }
     if (state.sessionPoisoned || state.exporting) {
       state.loadingShader = null;
@@ -1149,7 +1180,13 @@ function runNtscBisect() {
   if (!out || !state.session || typeof state.session.ntsc_bisect !== "function") return;
   out.style.whiteSpace = "pre";
   out.textContent = " running bisect (a few seconds)…";
-  setTimeout(() => {
+  setTimeout(async () => {
+    // Bisect is a long sync wasm call — never start it while an async call
+    // holds the session borrow (re-entrancy guard would throw).
+    let busyWaits = 0;
+    while (sessionBusy() && busyWaits++ < 250) {
+      await new Promise((r) => setTimeout(r, 40));
+    }
     try {
       const json = state.session.ntsc_bisect(
         JSON.stringify(state.config.ntsc.settings),
@@ -2709,7 +2746,9 @@ async function boot() {
 
     setLoading(true, "Initializing graphics & NTSCRT pipelines (WebGPU or WebGL2 + CPU)...");
     state.currentStep = "NtScrtSession.create";
-    state.session = await wasmMod.NtScrtSession.create("ntscrt-canvas");
+    // Gate every session call: wasm-bindgen holds the borrow across async
+    // awaits, so unguarded re-entry throws "recursive use of an object...".
+    state.session = gateSession(await wasmMod.NtScrtSession.create("ntscrt-canvas"));
     state.adapterInfo = JSON.parse(state.session.adapter_info_json());
 
     // Pick default shader AFTER adapter mode is known (lightest real shader on WebGL2).
