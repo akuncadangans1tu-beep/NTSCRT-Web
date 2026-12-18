@@ -336,6 +336,15 @@ pub struct WebEngine {
     need_reconfigure: bool,
     adapter_info: AdapterInfoSummary,
     last_gpu_error: Arc<Mutex<Option<String>>>,
+    /// Previous render's uncaptured GPU error, archived by `clear_gpu_error`.
+    /// Pipeline-creation failures arrive async (before the first render's
+    /// clear), so without this the only thing ever reported would be the
+    /// cascade they cause later ("invalid due to a previous error").
+    prior_gpu_error: Arc<Mutex<Option<String>>>,
+    /// Sticky: an archived root error showed the glitch compute pipelines are
+    /// unusable on this device — Glitch/TV then routes through the exact CPU
+    /// port (the same stage the WebGL2 compat path runs).
+    glitch_gpu_broken: bool,
 
     // Present only on WebGPU backend (WebGL2 lacks compute shaders & storage buffers).
     gpu_compute: Option<GpuCompute>,
@@ -875,6 +884,7 @@ impl WebEngine {
             .map_err(|e| anyhow!("request_device: {e:?}"))?;
 
         let last_gpu_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let prior_gpu_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         {
             let err_slot = last_gpu_error.clone();
             let tag = if backend_kind == BackendKind::WebGpu { "ntscrt-webgpu" } else { "ntscrt-webgl2" };
@@ -1074,6 +1084,8 @@ impl WebEngine {
             need_reconfigure: false,
             adapter_info,
             last_gpu_error,
+            prior_gpu_error,
+            glitch_gpu_broken: false,
             gpu_compute,
             blit_pipe,
             blit_bgl,
@@ -1921,12 +1933,49 @@ impl WebEngine {
 
     fn clear_gpu_error(&self) {
         if let Ok(mut g) = self.last_gpu_error.lock() {
-            *g = None;
+            if let Some(msg) = g.take() {
+                drop(g);
+                if let Ok(mut p) = self.prior_gpu_error.lock() {
+                    *p = Some(msg);
+                }
+            }
         }
     }
 
     fn take_gpu_error(&self) -> Option<String> {
         self.last_gpu_error.lock().ok().and_then(|mut g| g.take())
+    }
+
+    /// Consume the archived root cause (for error reports), when it differs
+    /// from the error being reported.
+    fn prior_note(&self, current: &str) -> String {
+        match self.take_prior_gpu_error() {
+            Some(p) if p != current => format!(" (earlier root cause: {p})"),
+            _ => String::new(),
+        }
+    }
+
+    fn take_prior_gpu_error(&self) -> Option<String> {
+        self.prior_gpu_error.lock().ok().and_then(|mut g| g.take())
+    }
+
+    /// Sticky device-capability fallbacks, armed from the archived root error
+    /// at the top of every pipeline encode (callers clear first, so the root
+    /// sits in `prior` by then).
+    fn arm_gpu_fallbacks(&mut self) {
+        let msg = self
+            .prior_gpu_error
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .or_else(|| self.last_gpu_error.lock().ok().and_then(|g| g.clone()));
+        let Some(msg) = msg else { return };
+        if !self.glitch_gpu_broken && msg.contains("glitch") {
+            self.glitch_gpu_broken = true;
+            web_sys::console::warn_1(&wasm_bindgen::JsValue::from_str(&format!(
+                "[ntscrt-web] glitch compute pipelines unusable on this device ({msg}) — routing Glitch/TV through the CPU port."
+            )));
+        }
     }
 
     fn dispatch_downscale(
@@ -2036,6 +2085,7 @@ impl WebEngine {
         cfg: &RenderConfig,
         want_cpu_out: bool,
     ) -> Result<(PipelineOut, wgpu::Texture, RenderStats)> {
+        self.arm_gpu_fallbacks();
         let (source_width, source_height) = {
             let src_ref = self.source.as_ref().context("no source image loaded")?;
             (src_ref.width, src_ref.height)
@@ -2091,6 +2141,10 @@ impl WebEngine {
         let tex_usage = wgpu::TextureUsages::TEXTURE_BINDING
             | wgpu::TextureUsages::COPY_DST
             | wgpu::TextureUsages::COPY_SRC;
+
+        // Parsed before the prepare block: the CPU-copy decision below must
+        // know whether the (possibly CPU-routed) glitch stage will need it.
+        let glitch_parsed = parse_glitch(cfg.glitch.as_ref(), version);
 
         // Reuse cached CPU output unless source/crop/digital/ntsc/frame changed.
         if self.prepared.as_ref().map(|p| &p.key) != Some(&key) {
@@ -2209,7 +2263,13 @@ impl WebEngine {
                     } else {
                         pre_cropped_tex
                     };
-                    let cpu = if is_compat { Some(processed_img) } else { None };
+                    // Keep a CPU copy when the glitch compute route is broken
+                    // on this device — the compat stage below needs pixels.
+                    let cpu = if is_compat || (self.glitch_gpu_broken && glitch_parsed.is_some()) {
+                        Some(processed_img)
+                    } else {
+                        None
+                    };
                     (cropped_size, cropped_tex, processed_tex, cpu, !has_cpu_effect)
                 };
 
@@ -2253,12 +2313,14 @@ impl WebEngine {
             (prep.cropped_size, orig, prep.processed.clone())
         };
         let downscale_spec = parse_downscale(cfg.downscale.as_ref(), cropped_size, one_field);
-        let glitch_parsed = parse_glitch(cfg.glitch.as_ref(), version);
 
-        // Downscale + VCR + Glitch / TV Receiver stage:
-        // GPU WGSL compute on WebGPU; exact 1:1 CPU WASM ports on WebGL2 compat mode.
         let mut total_cpu_ms = self.last_cpu_ms;
-        let (chain_input_tex, input_size, chain_input_cpu): (wgpu::Texture, (u32, u32), Option<Image>) = if is_compat {
+        // Downscale + VCR + Glitch / TV Receiver stage:
+        // GPU WGSL compute on WebGPU; exact 1:1 CPU WASM ports on WebGL2
+        // compat mode — and on any device whose glitch compute pipelines
+        // couldn't be built (armed from the root error at encode entry).
+        let (chain_input_tex, input_size, chain_input_cpu): (wgpu::Texture, (u32, u32), Option<Image>) =
+            if is_compat || (self.glitch_gpu_broken && glitch_parsed.is_some()) {
             let ds_key = format!("{downscale_spec:?}");
             let gl_key = glitch_parsed
                 .as_ref()
@@ -2643,7 +2705,7 @@ impl WebEngine {
         if let Some(err) = self.take_gpu_error() {
             self.gpu_errors += 1;
             let label = if self.backend_kind == BackendKind::WebGpu { "WebGPU" } else { "WebGL2" };
-            return Err(anyhow!("{label} error: {err}"));
+            return Err(anyhow!("{label} error: {err}{}", self.prior_note(&err)));
         }
         stats.renders = self.present_ok;
         stats.surface_fails = self.surface_fails;
@@ -2844,7 +2906,10 @@ impl WebEngine {
 
         if let Some(err) = self.take_gpu_error() {
             self.gpu_errors += 1;
-            return Err(anyhow!("GPU error during mirror: {err}"));
+            return Err(anyhow!(
+                "GPU error during mirror: {err}{}",
+                self.prior_note(&err)
+            ));
         }
         stats.renders = self.present_ok;
         stats.surface_fails = self.surface_fails;
@@ -2954,7 +3019,10 @@ impl WebEngine {
         read_buf.unmap();
 
         if let Some(err) = self.take_gpu_error() {
-            return Err(anyhow!("GPU error during export: {err}"));
+            return Err(anyhow!(
+                "GPU error during export: {err}{}",
+                self.prior_note(&err)
+            ));
         }
 
         if let Some((tw, th)) = cpu_scale_to {
