@@ -126,7 +126,7 @@ function normToLog(t, min, max) {
   return safeMin + r * r * (max - safeMin);
 }
 
-export function makeSliderControl({ label, value, min, max, step, defaultValue, help, percent = false, unit = "", logarithmic = false, onChange }) {
+export function makeSliderControl({ label, value, min, max, step, defaultValue, help, percent = false, unit = "", logarithmic = false, cpuStage = false, onChange }) {
   const valSpan = el("span", { class: "ctrl-value", text: formatNum(value, { percent, unit, step }) });
   const rangeMin = logarithmic ? 0 : min;
   const rangeMax = logarithmic ? 1 : max;
@@ -140,6 +140,10 @@ export function makeSliderControl({ label, value, min, max, step, defaultValue, 
     value: logarithmic ? logToNorm(value, min, max) : value,
     title: help || "Double-click label to reset",
   });
+  // NTSC/Digital sliders drive the CPU stage at source resolution — the app
+  // caps that stage to a preview-sized input while this slider is dragged
+  // (see endStageDrag in app.js).
+  if (cpuStage) input.dataset.stage = "cpu";
 
   input.addEventListener("input", () => {
     const raw = Number(input.value);

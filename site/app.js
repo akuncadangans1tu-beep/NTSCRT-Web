@@ -90,6 +90,14 @@ const state = {
   // Canvas-vs-stage sync: ResizeObserver marks this dirty so renders don't
   // force a layout read (clientWidth) every frame.
   _stageDirty: true,
+  // Interactive CPU-stage preview cap: true while an NTSC/Digital slider
+  // is held (payload asks the engine for a 640px stage input), and
+  // _stageCapUsed remembers that a capped render actually went out so the
+  // pointer-up settle re-render is only paid when it is needed.
+  stageDragging: false,
+  _stageCapUsed: false,
+  _renderPending: false,
+  _retryTimer: null,
 };
 
 // After deferred session calls (set_source_rgba, resize, force_reconfigure,
@@ -459,14 +467,28 @@ function scheduleSessionRetry() {
     }
     return;
   }
-  setTimeout(scheduleRender, Math.min(8 << Math.min(state._busyRetries - 1, 6), 400));
+  // Track the timer so the finishing render can cancel it and start a
+  // pending request immediately instead of waiting out the backoff — the
+  // backoff stays as the wedge safety net for holds that never release.
+  if (state._retryTimer) clearTimeout(state._retryTimer);
+  state._retryTimer = setTimeout(() => {
+    state._retryTimer = null;
+    scheduleRender();
+  }, Math.min(8 << Math.min(state._busyRetries - 1, 6), 400));
 }
 
 function buildRenderPayload() {
   const cfg = {
     ...state.config,
     compare_split: state.compareEnabled ? state.compareSplit : -1,
+    // Interactive CPU-stage cap: while an NTSC/Digital slider is dragged,
+    // Crop→Digital→NTSC runs on a 640px input so each tick costs a small
+    // fraction of a full-resolution pass (up to 1920px) — the settle
+    // render on pointer-up brings the full quality back. Exports ignore
+    // this (engine-side want_cpu_out guard).
+    stage_cap: state.stageDragging ? 640 : 0,
   };
+  if (state.stageDragging) state._stageCapUsed = true;
   // Timeline keyframes overlay the animated values at the playhead
   // (stills have no playhead — state.timelineT stays null there).
   const tl = state.config.timeline;
@@ -475,6 +497,37 @@ function buildRenderPayload() {
   }
   return cfg;
 }
+
+// --- Interactive CPU-stage cap (NTSC / Digital slider drags) ---------------
+// Those two stages run at source resolution inside the render, so on weak
+// devices every slider tick costs the full YIQ/codec pass and the preview
+// lags behind the handle. While such a slider is held, the payload asks the
+// engine for a 640px stage input (see buildRenderPayload); on pointer-up one
+// full-quality render settles back. Sliders that only touch the prepared
+// cache (Glitch/Shader) are deliberately not tagged — a cap there would
+// just thrash their cache entry.
+const CPU_STAGE_SLIDER = 'input[type="range"][data-stage="cpu"]';
+
+function endStageDrag() {
+  if (!state.stageDragging) return;
+  state.stageDragging = false;
+  if (state._stageCapUsed) {
+    state._stageCapUsed = false;
+    scheduleRender();
+  }
+}
+
+document.addEventListener(
+  "pointerdown",
+  (e) => {
+    const t = e.target;
+    if (t && t.matches && t.matches(CPU_STAGE_SLIDER)) state.stageDragging = true;
+  },
+  true,
+);
+document.addEventListener("pointerup", endStageDrag, true);
+document.addEventListener("pointercancel", endStageDrag, true);
+window.addEventListener("blur", endStageDrag);
 
 async function renderNow(opts = {}) {
   const allowDuringExport = Boolean(opts.allowDuringExport);
@@ -486,11 +539,14 @@ async function renderNow(opts = {}) {
     // tripping wasm-bindgen's re-entrancy guard ("recursive use of an
     // object..."), but give up with a notice if it never frees: an
     // orphaned hold must not spin an 8 ms timer forever.
+    state._renderPending = true;
     scheduleSessionRetry();
     return;
   }
   state._busyRetries = 0;
   state._busyGaveUp = false;
+  // This run serves the request that was pending from a busy window.
+  state._renderPending = false;
   state.renderNowBusy = true;
   try {
   // Wait briefly if the requested CRT shader pack is still downloading/compiling.
@@ -620,6 +676,19 @@ async function renderNow(opts = {}) {
   }
   } finally {
     state.renderNowBusy = false;
+    // The slider kept moving while we rendered: cancel the pending backoff
+    // timer and start the freshest request NOW — otherwise the next update
+    // waits out up to ~400 ms of backoff even though the session is free
+    // again (the classic "slider feels delayed" gap).
+    if (state._retryTimer) {
+      clearTimeout(state._retryTimer);
+      state._retryTimer = null;
+      state._busyRetries = 0;
+    }
+    if (state._renderPending) {
+      state._renderPending = false;
+      scheduleRender();
+    }
   }
 }
 
@@ -1119,6 +1188,7 @@ function renderDigitalTab(root) {
             defaultValue: p.default_value,
             percent: p.kind.percent,
             unit: p.kind.unit,
+            cpuStage: true,
             help: p.help,
             onChange: (v) => { d.values[p.id] = v; scheduleRender(); },
           }),
@@ -1185,6 +1255,7 @@ function renderNtscNode(node, settings, hiddenSet) {
       defaultValue: Number(state.meta.ntsc_defaults[node.name] ?? 0),
       percent: true,
       logarithmic: k.logarithmic,
+      cpuStage: true,
       help: node.description,
       onChange: (v) => { settings[node.name] = v; scheduleRender(); },
     });
@@ -1197,6 +1268,7 @@ function renderNtscNode(node, settings, hiddenSet) {
       max: k.max,
       step: 1,
       defaultValue: Number(state.meta.ntsc_defaults[node.name] ?? k.min),
+      cpuStage: true,
       help: node.description,
       onChange: (v) => { settings[node.name] = Math.round(v); scheduleRender(); },
     });
@@ -1210,6 +1282,7 @@ function renderNtscNode(node, settings, hiddenSet) {
       step: (k.max - k.min) / 200,
       defaultValue: Number(state.meta.ntsc_defaults[node.name] ?? k.min),
       logarithmic: k.logarithmic,
+      cpuStage: true,
       help: node.description,
       onChange: (v) => { settings[node.name] = v; scheduleRender(); },
     });
