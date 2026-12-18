@@ -442,6 +442,26 @@ function scheduleRender() {
   });
 }
 
+// Backoff for render retries while another session call is in flight:
+// 8,16,32…400 ms; after ~75 attempts (~30 s) stop scheduling and tell the
+// user — a permanently wedged session (e.g. an orphaned export readback)
+// must not burn CPU on a timer for the rest of the session's life. The
+// gate's flush handler re-triggers a render if the hold ever releases.
+function scheduleSessionRetry() {
+  state._busyRetries = (state._busyRetries || 0) + 1;
+  if (state._busyRetries > 75) {
+    if (!state._busyGaveUp) {
+      state._busyGaveUp = true;
+      showNotice(
+        "Preview paused — the render session has been busy for ~30 s. It resumes automatically if the session frees up; reload the page if this persists.",
+        10000,
+      );
+    }
+    return;
+  }
+  setTimeout(scheduleRender, Math.min(8 << Math.min(state._busyRetries - 1, 6), 400));
+}
+
 function buildRenderPayload() {
   const cfg = {
     ...state.config,
@@ -460,19 +480,17 @@ async function renderNow(opts = {}) {
   const allowDuringExport = Boolean(opts.allowDuringExport);
   if (!state.session || !state.config || state.sessionPoisoned || (state.exporting && !allowDuringExport)) return;
   // The Screen Loop step awaits WASM — never let two renders overlap.
-  if (state.renderNowBusy) {
-    // A render (mirror readback can take a while) is already running — retry
-    // so a video step / scrub that landed mid-render isn't silently dropped.
-    setTimeout(scheduleRender, 8);
+  if (state.renderNowBusy || sessionBusy()) {
+    // A render or a gated async wasm call (mirror readback / export /
+    // Screen Loop) owns the session — retry with backoff instead of
+    // tripping wasm-bindgen's re-entrancy guard ("recursive use of an
+    // object..."), but give up with a notice if it never frees: an
+    // orphaned hold must not spin an 8 ms timer forever.
+    scheduleSessionRetry();
     return;
   }
-  if (sessionBusy()) {
-    // A wasm async method (mirror readback / export / Screen Loop) holds the
-    // session borrow — retry shortly instead of tripping wasm-bindgen's
-    // re-entrancy guard ("recursive use of an object...").
-    setTimeout(scheduleRender, 8);
-    return;
-  }
+  state._busyRetries = 0;
+  state._busyGaveUp = false;
   state.renderNowBusy = true;
   try {
   // Wait briefly if the requested CRT shader pack is still downloading/compiling.
@@ -2330,7 +2348,22 @@ async function runVideoExport() {
   $("vexp-close").disabled = true;
   $("vexp-cancel").hidden = false;
 
+  // Watchdog: if the exporter stops making progress for 3 minutes (wedged
+  // browser encoder, dead GPU readback, giant audio decode), abort it —
+  // every await in the export path races this signal, so the dialog
+  // recovers with a message instead of hanging until the machine is
+  // restarted.
+  let lastProgressAt = performance.now();
+  let stalled = false;
+  const stallTimer = setInterval(() => {
+    if (state.exporting && performance.now() - lastProgressAt > 180_000) {
+      stalled = true;
+      abort.abort();
+    }
+  }, 5_000);
+
   const onProgress = (p) => {
+    lastProgressAt = performance.now();
     $("vexp-progress-bar").style.width = `${p.pct}%`;
     if (p.phase === "audio") {
       $("vexp-progress-text").textContent = "Decoding audio track...";
@@ -2431,7 +2464,9 @@ async function runVideoExport() {
     );
   } catch (err) {
     if (err?.name === "AbortError") {
-      $("vexp-progress-text").textContent = "Export cancelled.";
+      $("vexp-progress-text").textContent = stalled
+        ? "Export stalled — no progress for 3 minutes, cancelled. Try Quick Test (5s), a smaller Output Width, and uncheck audio for large sources; hard-refresh first if the preview misbehaves."
+        : "Export cancelled.";
     } else if (isWasmPoisonError(err)) {
       recordSessionFailure("video_export", err);
       showError("Export Panic (WASM Reset Needed)", formatPoisonBanner(String(err)));
@@ -2441,6 +2476,7 @@ async function runVideoExport() {
       showError("Video Export Failed", String(err));
     }
   } finally {
+    clearInterval(stallTimer);
     state.exporting = false;
     state.videoAbort = null;
     $("vexp-start").disabled = false;

@@ -87,6 +87,14 @@ git push -u origin main
   edge frame — if it is visible, the surface is presenting. Open **Info** and
   check *Renders* (must tick up), *Surface Fails*, *GPU Errors*, *Canvas
   Size*, and *Alpha Mode* to pinpoint a display-chain issue.
+- **Export freezes or the page stops responding:** every export step now
+  races the **Cancel** button, encoder flushes have hard timeouts, and a
+  watchdog aborts automatically after 3 minutes without progress (you'll
+  see *"Export stalled…"* instead of a dead page). If it happens:
+  hard-refresh, start with **Quick Test (5s)** at **480/640 px**, and
+  uncheck **Keep original audio** for large sources — files over 512 MB
+  skip audio automatically to protect memory. Still misbehaving? Send the
+  exact on-screen message.
 - **Teal edge frame never appears (GPU canvas not compositing):** the app
   detects this automatically — it probes the canvas corner (which the blit
   always paints teal) after each render and, after three consecutive misses,

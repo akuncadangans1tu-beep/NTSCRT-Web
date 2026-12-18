@@ -225,6 +225,59 @@ export async function probeVideoExportSupport(width = 640, height = 480, fps = 3
   return result;
 }
 
+/**
+ * Race a promise against an AbortSignal and an optional hard timeout.
+ * Used so a wedged browser encoder / dead GPU readback / giant audio decode
+ * can never strand the export dialog: Cancel always wins, and a timeout turns
+ * a silent hang into a visible error. The underlying promise keeps running
+ * (its rejection stays handled — no unhandledrejection).
+ */
+function raceAbort(promise, signal, timeoutMs = 0) {
+  if (!signal && !(timeoutMs > 0)) return promise;
+  return new Promise((resolve, reject) => {
+    let done = false;
+    let timer = null;
+    const onAbort = () => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      reject(new DOMException("Export cancelled", "AbortError"));
+    };
+    const settle = (fn, v) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      if (signal) signal.removeEventListener("abort", onAbort);
+      fn(v);
+    };
+    if (signal) {
+      if (signal.aborted) {
+        onAbort();
+      } else {
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
+    }
+    if (timeoutMs > 0 && !done) {
+      timer = setTimeout(() => {
+        if (done) return;
+        done = true;
+        if (signal) signal.removeEventListener("abort", onAbort);
+        reject(
+          new Error(
+            `Export step timed out after ${Math.round(timeoutMs / 1000)}s (browser encoder or readback stopped responding).`,
+          ),
+        );
+      }, timeoutMs);
+    }
+    // ALWAYS attach handlers — even when we already rejected above — so the
+    // underlying promise's later rejection stays handled.
+    Promise.resolve(promise).then(
+      (v) => settle(resolve, v),
+      (e) => settle(reject, e),
+    );
+  });
+}
+
 async function decodeAndSliceAudio(file, inTime, outTime, targetRate = 48000) {
   const AudioCtx = window.AudioContext || window.webkitAudioContext;
   if (!AudioCtx) return null;
@@ -309,8 +362,15 @@ async function encodeAudioIntoMuxer(audioClip, codec, muxer, signal) {
       await new Promise((r) => setTimeout(r, 0));
     }
   }
-  await encoder.flush();
-  encoder.close();
+  try {
+    await raceAbort(encoder.flush(), signal, 60_000);
+  } finally {
+    try {
+      encoder.close();
+    } catch {
+      /* already closed */
+    }
+  }
   if (encodeError) throw encodeError;
 }
 
@@ -361,9 +421,20 @@ export async function exportVideoOffline({
     // Decode audio up front (only if requested & supported).
     let audioClip = null;
     if (keepAudio && typeof window.AudioEncoder === "function" && typeof window.AudioData === "function") {
-      onProgress?.({ phase: "audio", frame: 0, totalFrames, pct: 0, etaSec: null });
-      audioClip = await decodeAndSliceAudio(videoMeta.file, inTime, outTime, 48000);
-      if (!audioClip) audioNote = "No decodable audio track found (exported video only).";
+      // The whole source file lands in JS memory for decodeAudioData, then
+      // again as PCM — on a modest laptop a big file can exhaust memory and
+      // freeze the machine. Skip audio above this size with a clear note.
+      const MAX_AUDIO_SRC = 512 * 1024 * 1024;
+      if (videoMeta.file.size > MAX_AUDIO_SRC) {
+        audioNote = `Source is ${Math.round(videoMeta.file.size / (1024 * 1024))} MB — audio skipped to keep memory safe (video only).`;
+      } else {
+        onProgress?.({ phase: "audio", frame: 0, totalFrames, pct: 0, etaSec: null });
+        audioClip = await raceAbort(
+          decodeAndSliceAudio(videoMeta.file, inTime, outTime, 48000),
+          signal,
+        );
+        if (!audioClip) audioNote = "No decodable audio track found (exported video only).";
+      }
     }
 
     const keyframeEvery = Math.max(1, Math.round(fps * 2));
@@ -409,7 +480,7 @@ export async function exportVideoOffline({
         },
         configAt ? configAt(normT) : null,
       );
-      const out = await session.export_rgba(JSON.stringify(frameCfg), maxWidth);
+      const out = await raceAbort(session.export_rgba(JSON.stringify(frameCfg), maxWidth), signal);
 
       // Lazily configure muxer + encoder from the real first processed frame size (even dims required).
       if (!encoder) {
@@ -580,10 +651,15 @@ export async function exportVideoOffline({
 
     if (videoEncodeErr) throw videoEncodeErr;
     onProgress?.({ phase: "muxing", frame: totalFrames, totalFrames, pct: 100, etaSec: 0 });
-    await encoder.flush();
+    // Raced against Cancel + a hard timeout: a wedged browser encoder must
+    // surface as an error instead of stranding the dialog at "Finalizing".
+    await raceAbort(encoder.flush(), signal, 120_000);
 
     if (audioIncluded && audioClip && encoder._ntscrtAudioCodec) {
-      await encodeAudioIntoMuxer(audioClip, encoder._ntscrtAudioCodec, muxer, signal);
+      await raceAbort(
+        encodeAudioIntoMuxer(audioClip, encoder._ntscrtAudioCodec, muxer, signal),
+        signal,
+      );
     }
 
     const outFmt = encoder._ntscrtFormat || "webm";
@@ -724,7 +800,7 @@ export async function exportGifOffline({
         },
         configAt ? configAt(normT) : null,
       );
-      const out = await session.export_rgba(JSON.stringify(frameCfg), maxWidth);
+      const out = await raceAbort(session.export_rgba(JSON.stringify(frameCfg), maxWidth), signal);
       encodedWidth = out.width;
       encodedHeight = out.height;
 
