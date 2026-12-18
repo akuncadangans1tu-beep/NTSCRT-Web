@@ -2311,14 +2311,12 @@ function updateVideoExportSummary() {
   const frames = Math.max(1, Math.round(dur * fps));
   const isGif = $("vexp-format").value === "gif";
   const fmt = $("vexp-format").value.toUpperCase();
-  const scaleVal = Number($("vexp-scale").value || 0);
-  const scaleTxt = scaleVal > 0 ? `≤ ${scaleVal}px` : "Native";
   $("vexp-ratio-custom").hidden = $("vexp-ratio").value !== "custom";
   const ratio = getExportRatio();
-  const ratioTxt = ratio ? ` · ratio ${ratio.label} (letterboxed)` : "";
+  const ratioTxt = ratio ? ` · ratio ${ratio.label} (letterboxed)` : " · native size";
   $("vexp-audio").disabled = isGif;
   $("vexp-summary").textContent =
-    `${formatTime(inTime)} → ${formatTime(outTime)} (${dur.toFixed(2)}s) · ${frames} frames @ ${fps} fps · ${fmt} · ${scaleTxt}${ratioTxt}` +
+    `${formatTime(inTime)} → ${formatTime(outTime)} (${dur.toFixed(2)}s) · ${frames} frames @ ${fps} fps · ${fmt}${ratioTxt}` +
     (isGif ? " · silent — keep clips short, GIFs get big" : "");
 }
 
@@ -2357,7 +2355,6 @@ async function runVideoExport() {
     showNotice("Screen Loop runs on still previews; this video export renders the flat picture.", 6000);
   }
   const format = $("vexp-format").value;
-  const maxWidth = Number($("vexp-scale").value || 0);
   const ratio = getExportRatio();
   const fps = Number($("vexp-fps").value || 30);
   const keepAudio = $("vexp-audio").checked;
@@ -2420,7 +2417,6 @@ async function runVideoExport() {
         fps,
         inTime,
         outTime,
-        maxWidth,
         ratio,
         previewMaxEdge: previewMaxEdgeForMode(),
         renderConfigBase,
@@ -2436,7 +2432,6 @@ async function runVideoExport() {
         fps,
         inTime,
         outTime,
-        maxWidth,
         ratio,
         previewMaxEdge: previewMaxEdgeForMode(),
         keepAudio,
@@ -2453,7 +2448,6 @@ async function runVideoExport() {
         fps,
         inTime,
         outTime,
-        maxWidth,
         ratio,
         renderAtTime: async (t) => {
           const grabbed = state.videoGrabber.grab(state.video.video, previewMaxEdgeForMode());
@@ -2720,7 +2714,7 @@ function bindEvents() {
 
   // Video export modal controls (the summary handler also toggles the
   // custom-ratio W:H inputs row).
-  ["vexp-format", "vexp-scale", "vexp-fps", "vexp-range", "vexp-ratio"].forEach((id) => {
+  ["vexp-format", "vexp-fps", "vexp-range", "vexp-ratio"].forEach((id) => {
     $(id).addEventListener("change", updateVideoExportSummary);
   });
   ["vexp-ratio-w", "vexp-ratio-h"].forEach((id) => {
