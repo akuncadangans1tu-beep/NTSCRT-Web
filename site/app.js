@@ -37,6 +37,9 @@ const $ = (id) => document.getElementById(id);
 
 const state = {
   wasm: null,
+  // Compiled once at boot and shared with the preview worker (a
+  // structured clone of WebAssembly.Module is a cheap handle copy).
+  wasmModule: null,
   session: null,
   meta: null,
   shaderManifest: null,
@@ -813,11 +816,14 @@ async function createWorkerSession() {
     type: "module",
   });
   try {
-    // Compile the wasm once here and hand the module over — same trick as
-    // export-pool.js (a structured clone of WebAssembly.Module is cheap).
-    const resp = await fetch(new URL("./pkg/ntscrt_web_bg.wasm", import.meta.url));
-    if (!resp.ok) throw new Error(`wasm fetch failed (${resp.status})`);
-    const module = await WebAssembly.compileStreaming(resp);
+    // The wasm was compiled exactly once at boot (state.wasmModule) —
+    // handing that module to the worker is a cheap structured-clone handle
+    // copy, so boot pays for a single compilation, like before the worker
+    // move. (This function used to fetch + compileStreaming the wasm a
+    // SECOND time, serially after the main compile — the "loading is so
+    // slow now" regression.)
+    const module = state.wasmModule;
+    if (!module) throw new Error("wasm module not compiled yet");
     const canvas = $("ntscrt-canvas");
     const width = Math.max(1, canvas?.width || 960);
     const height = Math.max(1, canvas?.height || 720);
@@ -3199,6 +3205,28 @@ function bindEvents() {
 async function boot() {
   bindEvents();
 
+  // Kick off the wasm fetch+compile and the glue import immediately: they
+  // overlap the manifest fetches below, and the wasm is compiled EXACTLY
+  // ONCE for the whole app — the main thread instantiates it, the preview
+  // worker receives the same WebAssembly.Module as a cheap handle copy.
+  // (Compiling a second time inside createWorkerSession made "Loading
+  // NTSCRT WebAssembly module..." visibly slower than before the worker
+  // move.)
+  const wasmReady = (async () => {
+    const resp = await fetch(new URL("./pkg/ntscrt_web_bg.wasm", import.meta.url));
+    if (!resp.ok) throw new Error(`wasm fetch failed (${resp.status})`);
+    try {
+      // Streaming compile (fast path) — clone so the buffered fallback
+      // below still has the body if streaming rejects on MIME.
+      return await WebAssembly.compileStreaming(resp.clone());
+    } catch {
+      return WebAssembly.compile(await resp.arrayBuffer());
+    }
+  })();
+  wasmReady.catch(() => {}); // rejection surfaces at the awaited site below
+  const glueReady = import("./pkg/ntscrt_web.js");
+  glueReady.catch(() => {});
+
   // Always load preset index & shader manifest so users can inspect them even without WebGPU.
   try {
     const [pResp, sResp] = await Promise.all([
@@ -3229,9 +3257,11 @@ async function boot() {
 
   try {
     setLoading(true, "Loading NTSCRT WebAssembly module...");
-    const wasmMod = await import("./pkg/ntscrt_web.js");
-    await wasmMod.default();
+    const wasmMod = await glueReady;
+    const wasmModule = await wasmReady;
+    await wasmMod.default(wasmModule);
     state.wasm = wasmMod;
+    state.wasmModule = wasmModule;
     state.meta = JSON.parse(wasmMod.get_metadata_json());
     $("info-sha").textContent = state.meta.ntscrt_sha.slice(0, 12);
 
