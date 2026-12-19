@@ -31,6 +31,10 @@ const DEFER_METHODS = new Set([
 ]);
 
 let holds = 0;
+// Generation counter: a session swap (worker → main fallback, GPU rebuild)
+// invalidates every hold taken against the old object. Stale releases from
+// the dead session are ignored instead of decrementing the new counter.
+let gen = 0;
 const pending = [];
 let flushScheduled = false;
 let onFlush = null;
@@ -69,7 +73,8 @@ function scheduleFlush() {
   setTimeout(flush, 0);
 }
 
-function releaseHold() {
+function releaseHold(myGen = gen) {
+  if (myGen !== gen) return; // stale session — counter already reset
   holds--;
   if (holds === 0) scheduleFlush();
 }
@@ -93,6 +98,7 @@ export function gateSession(raw) {
               // latest source/resize state (e.g. the frame a queued export
               // is about to render).
               if (pending.length > 0) flush();
+              const myGen = gen;
               holds++;
               let result;
               try {
@@ -103,14 +109,16 @@ export function gateSession(raw) {
                 return;
               }
               // Registered before the caller's await resumes, so the hold is
-              // released first.
+              // released first. A release from a previous generation (the
+              // session was swapped and resetSessionGate ran) is dropped —
+              // the counter now belongs to the fresh session.
               Promise.resolve(result).then(
                 (v) => {
-                  releaseHold();
+                  releaseHold(myGen);
                   resolve(v);
                 },
                 (err) => {
-                  releaseHold();
+                  releaseHold(myGen);
                   reject(err);
                 },
               );
@@ -137,6 +145,17 @@ export function gateSession(raw) {
 
 export function sessionBusy() {
   return holds > 0;
+}
+
+// A session swap discards the old wasm object: any hold or deferred call
+// it left behind points at a borrow that will never release — without a
+// reset the fresh session would be bricked by it (every async call queued
+// forever, every busy-wait expiring). Bump the generation and start clean;
+// pending deferred calls are dropped because they target the dead object.
+export function resetSessionGate() {
+  gen++;
+  holds = 0;
+  pending.length = 0;
 }
 
 /** App registers a callback that runs after deferred calls flush. */
