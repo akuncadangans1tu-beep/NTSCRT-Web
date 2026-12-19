@@ -2887,12 +2887,34 @@ async function toggleWebcam() {
   }
   const btn = $("btn-webcam");
   btn.disabled = true;
+  // Visible feedback while the permission prompt is up — a click must
+  // never look like a no-op, even if the browser prompt is behind
+  // another window.
+  btn.textContent = "…";
   let stream = null;
   try {
-    stream = await navigator.mediaDevices.getUserMedia({
+    let requestTimedOut = false;
+    const request = navigator.mediaDevices.getUserMedia({
       video: { facingMode: { ideal: "user" }, width: { ideal: 1280 }, height: { ideal: 720 } },
       audio: false,
     });
+    // If the race is lost to the timer and the prompt is answered later,
+    // stop the late stream immediately so the camera light can't stick on.
+    request.then(
+      (s) => {
+        if (requestTimedOut) s.getTracks().forEach((t) => t.stop());
+      },
+      () => {},
+    );
+    stream = await Promise.race([
+      request,
+      new Promise((_, reject) =>
+        setTimeout(() => {
+          requestTimedOut = true;
+          reject(new Error("Camera request timed out — no response to the permission prompt."));
+        }, 15000),
+      ),
+    ]);
     const video = document.createElement("video");
     video.srcObject = stream;
     video.muted = true;
@@ -2939,6 +2961,7 @@ async function toggleWebcam() {
     );
   } catch (err) {
     stream?.getTracks().forEach((t) => t.stop());
+    btn.textContent = "Webcam";
     const s = String(err);
     const msg = /denied|permission|notallowed/i.test(s)
       ? "Camera permission denied — allow camera access for this site and try again."
@@ -3409,7 +3432,9 @@ function bindEvents() {
   });
 
   $("btn-webcam").addEventListener("click", () => {
-    void toggleWebcam();
+    // Never swallow a rejection silently — a dead click with no message
+    // is indistinguishable from a broken button.
+    toggleWebcam().catch((err) => showError("Webcam Failed", String(err)));
   });
 
   applyPresentModeUI();

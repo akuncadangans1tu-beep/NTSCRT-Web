@@ -11,15 +11,21 @@
  *              are tolerated — one 404 must not fail the install.
  *  - fetch:    navigations are network-first (a deploy appears on the
  *              next visit; the cache only takes over when offline);
- *              every other same-origin GET is stale-while-revalidate —
- *              served instantly from cache and refreshed in the
- *              background, so shader packs, muxers, and future pkg
- *              files become offline-ready as soon as they are used once.
+ *              APP CODE (html/js/css/webmanifest outside pkg/ and
+ *              assets/) is network-first too — a fresh index.html must
+ *              never point at a stale cached module (that's how the
+ *              Webcam button once rendered without its click handler);
+ *              everything else (wasm, shader packs, muxers, media) is
+ *              stale-while-revalidate — served instantly from cache and
+ *              refreshed in the background, so big files become
+ *              offline-ready as soon as they are used once. pkg/ glue +
+ *              wasm stay together on SWR: they are a version-locked pair
+ *              and the wasm should answer from cache on repeat loads.
  *
  * Bump CACHE when this file's own logic changes (asset content updates
  * flow in through revalidation without a bump).
  */
-const CACHE = "ntscrt-web-v1";
+const CACHE = "ntscrt-web-v2";
 
 const SHELL = [
   "./",
@@ -100,6 +106,32 @@ self.addEventListener("fetch", (event) => {
         })
         .catch(() =>
           caches.match(req).then((hit) => hit || caches.match("./")),
+        ),
+    );
+    return;
+  }
+
+  // App code is network-first: deploys must land atomically in the page —
+  // no fresh HTML driving a stale cached module. Offline (or network
+  // error) falls back to the cache, so the PWA still opens without a
+  // connection. pkg/ and assets/ are excluded: the wasm glue + binary are
+  // a version-locked pair and big files should answer from cache.
+  const isAppCode =
+    /\.(m?js|css|html|webmanifest)$/.test(url.pathname) &&
+    !url.pathname.includes("/pkg/") &&
+    !url.pathname.includes("/assets/");
+  if (isAppCode) {
+    event.respondWith(
+      fetch(req)
+        .then((res) => {
+          if (res && res.ok) {
+            const copy = res.clone();
+            caches.open(CACHE).then((cache) => cache.put(req, copy));
+          }
+          return res;
+        })
+        .catch(() =>
+          caches.match(req).then((hit) => hit || Response.error()),
         ),
     );
     return;
