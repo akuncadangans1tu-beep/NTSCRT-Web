@@ -92,6 +92,13 @@ const state = {
   videoLastRenderedTime: -1,
   videoAbort: null,
 
+  // Live camera source (getUserMedia) — deliberately separate from video
+  // mode: a MediaStream can't be seeked, so clip/timeline/export paths
+  // (all keyed on state.video) stay inert while it's active. PNG export
+  // still works — it snapshots the current session frame.
+  webcam: null, // { stream, video, handle, rvfc, lastPush }
+  webcamFrameBusy: false,
+
   // Preview present policy: "auto" (default — probe the GPU canvas and fall
   // back to the CPU mirror when it isn't compositing), "gpu" or "cpu" forced
   // from the Info dialog. Legacy ntscrt-present values are ignored so old
@@ -163,6 +170,10 @@ window.addEventListener("unhandledrejection", (ev) => {
   if (!state.lastConsolePanic && ev.reason) {
     state.lastConsolePanic = String(ev.reason).slice(0, 600);
   }
+});
+window.addEventListener("pagehide", () => {
+  // Leaving the page must release the camera track — the light goes off.
+  stopWebcam();
 });
 
 function isWasmPoisonError(err) {
@@ -683,7 +694,7 @@ async function renderNow(opts = {}) {
   // Screen Loop (stills only): film the scene first — this rebuilds the
   // tunnel when a knob, the look, the size, or the source changed, then
   // sets the camera's picture as the pipeline's source.
-  if (state.config.howl?.enabled && !state.video && state.session.howl_frame) {
+  if (state.config.howl?.enabled && !state.video && !state.webcam && state.session.howl_frame) {
     try {
       state.currentStep = "howl_frame";
       const seconds = Number(state.config.howl.seconds);
@@ -769,7 +780,7 @@ async function renderNow(opts = {}) {
       trackAutoGpuRender();
     }
     // Keep the loop's camera running: its move plays over `seconds`.
-    if (state.config.howl?.enabled && !state.video && !state.exporting) {
+    if (state.config.howl?.enabled && !state.video && !state.webcam && !state.exporting) {
       scheduleRender();
     }
   } catch (err) {
@@ -1028,6 +1039,7 @@ async function finishSessionRebuild() {
   try {
     let seeded = false;
     if (state.video) seeded = pushCurrentVideoFrame(false);
+    if (!seeded && state.webcam) seeded = pushWebcamFrame(false);
     if (!seeded && state._lastSource) {
       state.session.set_source_rgba(state._lastSource.width, state._lastSource.height, state._lastSource.rgba);
       state.session.reset_digital_state?.();
@@ -2573,6 +2585,10 @@ function stopVideoLoop() {
 }
 
 function clearVideoMode() {
+  // Every source switch (test pattern / image file / video file) also
+  // releases the camera — the camera light must never stay on behind
+  // another source. stopWebcam() is a no-op when no webcam is running.
+  stopWebcam();
   stopVideoLoop();
   state.timelineT = null;
   if (state.video) {
@@ -2764,6 +2780,177 @@ async function toggleVideoPlay() {
   }
   updateVideoTransportUI();
   scheduleVideoTick();
+}
+
+// --- Webcam live source ------------------------------------------------------
+// A MediaStream behind a hidden <video> reuses the video machinery's grabber
+// without entering video mode: no transport, no trim, no timeline playhead,
+// no frame-by-frame export (a live stream can't be seeked). The session just
+// keeps receiving fresh frames — same set_source_rgba path video uses.
+
+function pushWebcamFrame(renderImmediately = false) {
+  if (!state.webcam || !state.session || state.sessionPoisoned || state.exporting) return false;
+  const v = state.webcam.video;
+  if (v.readyState < 2 || !v.videoWidth) return false;
+  const grabbed = state.videoGrabber.grab(v, previewMaxEdgeForMode());
+  if (!grabbed) return false;
+  state.sourceSize = { width: grabbed.width, height: grabbed.height };
+  try {
+    state.currentStep = `set_source_rgba(webcam:${grabbed.width}x${grabbed.height})`;
+    state.session.set_source_rgba(grabbed.width, grabbed.height, grabbed.rgba);
+    if (renderImmediately) renderNow();
+    else scheduleRender();
+    return true;
+  } catch (err) {
+    if (isWasmPoisonError(err)) {
+      recordSessionFailure(state.currentStep, err);
+      stopWebcam();
+      showError("WASM Session Locked", formatPoisonBanner(String(err)));
+    } else {
+      showError("Webcam Frame Error", String(err));
+    }
+    return false;
+  }
+}
+
+function scheduleWebcamTick() {
+  if (!state.webcam) return;
+  const vid = state.webcam.video;
+  const step = () => {
+    if (!state.webcam) return;
+    // ~30 fps cap — plenty for a live look, kind to CPU-compat devices.
+    const now = performance.now();
+    if (!state.webcamFrameBusy && !state.exporting && now - state.webcam.lastPush >= 33) {
+      state.webcam.lastPush = now;
+      state.webcamFrameBusy = true;
+      pushWebcamFrame(true);
+      state.webcamFrameBusy = false;
+    }
+    scheduleWebcamTick();
+  };
+  if (typeof vid.requestVideoFrameCallback === "function") {
+    state.webcam.rvfc = true;
+    state.webcam.handle = vid.requestVideoFrameCallback(step);
+  } else {
+    state.webcam.rvfc = false;
+    state.webcam.handle = requestAnimationFrame(step);
+  }
+}
+
+function stopWebcam() {
+  if (!state.webcam) return;
+  const { stream, video, handle, rvfc } = state.webcam;
+  if (handle != null) {
+    if (rvfc && typeof video.cancelVideoFrameCallback === "function") {
+      video.cancelVideoFrameCallback(handle);
+    } else {
+      cancelAnimationFrame(handle);
+    }
+  }
+  stream.getTracks().forEach((t) => t.stop());
+  try {
+    video.pause();
+    video.srcObject = null;
+  } catch {
+    /* already detached */
+  }
+  state.webcam = null;
+  const btn = $("btn-webcam");
+  if (btn) {
+    btn.setAttribute("aria-pressed", "false");
+    btn.classList.remove("active");
+    btn.textContent = "Webcam";
+  }
+}
+
+async function toggleWebcam() {
+  if (state.exporting) {
+    showNotice("Wait for the current export to finish first.");
+    return;
+  }
+  if (state.webcam) {
+    stopWebcam();
+    showNotice("Webcam stopped — the last camera frame stays as the source (Export PNG saves it).");
+    scheduleRender();
+    return;
+  }
+  if (!state.session || state.sessionPoisoned) {
+    showError("Webcam Unavailable", "The render session isn't ready — refresh the page first.");
+    return;
+  }
+  if (!navigator.mediaDevices?.getUserMedia) {
+    showError(
+      "Webcam Unavailable",
+      "This browser does not expose camera access here (needs HTTPS and a modern browser).",
+    );
+    return;
+  }
+  const btn = $("btn-webcam");
+  btn.disabled = true;
+  let stream = null;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: { ideal: "user" }, width: { ideal: 1280 }, height: { ideal: 720 } },
+      audio: false,
+    });
+    const video = document.createElement("video");
+    video.srcObject = stream;
+    video.muted = true;
+    video.playsInline = true;
+    await new Promise((resolve, reject) => {
+      let done = false;
+      const finish = (err) => {
+        if (done) return;
+        done = true;
+        video.removeEventListener("loadeddata", onOk);
+        video.removeEventListener("error", onErr);
+        clearTimeout(timer);
+        if (err) reject(err);
+        else resolve();
+      };
+      const onOk = () => finish(null);
+      const onErr = () => finish(new Error("The camera produced no frames."));
+      const timer = setTimeout(() => finish(new Error("Timed out starting the camera.")), 10000);
+      video.addEventListener("loadeddata", onOk);
+      video.addEventListener("error", onErr);
+      if (video.readyState >= 2) finish(null);
+    });
+    await video.play().catch(() => {}); // muted autoplay is allowed
+    // Switch sources: release a playing file video first (no-op otherwise),
+    // then the camera takes over as the session's live source.
+    clearVideoMode();
+    state.webcam = { stream, video, handle: null, rvfc: false, lastPush: 0 };
+    // Camera unplugged / claimed by another app mid-session.
+    stream.getVideoTracks()[0]?.addEventListener("ended", () => {
+      if (state.webcam?.stream === stream) {
+        stopWebcam();
+        showNotice("Camera disconnected — webcam stopped (the last frame stays as the source).");
+      }
+    });
+    if (!pushWebcamFrame(true)) throw new Error("Camera frames could not reach the renderer.");
+    scheduleWebcamTick();
+    btn.setAttribute("aria-pressed", "true");
+    btn.classList.add("active");
+    btn.textContent = "● Live";
+    const label = stream.getVideoTracks()[0]?.label || "camera";
+    showNotice(
+      `Webcam live (${label}) — the full NTSCRT pipeline is running on your camera. Click Webcam to stop.`,
+      9000,
+    );
+  } catch (err) {
+    stream?.getTracks().forEach((t) => t.stop());
+    const s = String(err);
+    const msg = /denied|permission|notallowed/i.test(s)
+      ? "Camera permission denied — allow camera access for this site and try again."
+      : /notfound|nodevices|no camera/i.test(s)
+        ? "No camera found on this device."
+        : /notreadable|inuse|abort|could not start/i.test(s)
+          ? "The camera is in use by another app."
+          : s;
+    showError("Webcam Failed", msg);
+  } finally {
+    btn.disabled = false;
+  }
 }
 
 async function stepVideoFrames(delta) {
@@ -3219,6 +3406,10 @@ function bindEvents() {
   $("btn-pattern").addEventListener("click", () => {
     state.sourcePatternIdx = (state.sourcePatternIdx + 1) % 2;
     loadSourcePattern(state.sourcePatternIdx);
+  });
+
+  $("btn-webcam").addEventListener("click", () => {
+    void toggleWebcam();
   });
 
   applyPresentModeUI();
