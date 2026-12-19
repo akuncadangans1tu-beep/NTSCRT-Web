@@ -556,16 +556,33 @@ function scheduleSessionRetry() {
   }, Math.min(8 << Math.min(state._busyRetries - 1, 6), 400));
 }
 
+// Live-source CPU-stage cap: a playing video or the webcam can't skip
+// frames, and the Digital stage (camera + codec simulation) is by far the
+// heaviest per-frame CPU work — at 960–1280px input it turns a 30 fps
+// camera into a slideshow on older hardware. Cap Crop→Digital→NTSC at
+// 640px for those frames (~4× cheaper, the same quality bar NTSC/Digital
+// slider drags already use) while Digital is on. Exports are excluded
+// (they always want full resolution); stills are excluded (one render,
+// no framerate to protect).
+function liveStageCapActive() {
+  return Boolean(
+    !state.exporting && (state.webcam || state.videoPlaying) && state.config?.digital?.enabled,
+  );
+}
+
 function buildRenderPayload() {
   const cfg = {
     ...state.config,
     compare_split: state.compareEnabled ? state.compareSplit : -1,
-    // Interactive CPU-stage cap: while an NTSC/Digital slider is dragged,
-    // Crop→Digital→NTSC runs on a 640px input so each tick costs a small
-    // fraction of a full-resolution pass (up to 1920px) — the settle
-    // render on pointer-up brings the full quality back. Exports ignore
-    // this (engine-side want_cpu_out guard).
-    stage_cap: state.stageDragging ? 640 : 0,
+    // Interactive CPU-stage cap: Crop→Digital→NTSC runs on a 640px input
+    // so each tick costs a small fraction of a full-resolution pass (up
+    // to 1920px). Held while an NTSC/Digital slider is dragged (the
+    // settle render on pointer-up restores full quality), and — because
+    // live frames can't wait — for every frame of a playing video or the
+    // webcam while the Digital stage is on (liveStageCapActive). Exports
+    // ignore all of this (state.exporting guard + engine-side
+    // want_cpu_out guard).
+    stage_cap: state.stageDragging || liveStageCapActive() ? 640 : 0,
   };
   // A pack that hasn't landed yet (background load) renders this frame
   // WITHOUT CRT instead of blocking the preview — the engine skips the
