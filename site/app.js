@@ -633,9 +633,10 @@ async function renderNow(opts = {}) {
         state.config.shader.enabled = false;
         state.config.shader.preset = null;
         updateTabDots();
+        const cause = state.lastShaderError ? ` (${String(state.lastShaderError).slice(0, 180)})` : "";
         showNotice(
-          "CRT shader could not load — the preview continues without it (Crop / Digital / NTSC / Downscale / VCR / Glitch unaffected).",
-          9000,
+          `CRT shader could not load${cause} — the preview continues without it (Crop / Digital / NTSC / Downscale / VCR / Glitch unaffected).`,
+          12000,
         );
         // fall through and render now
       } else {
@@ -1073,9 +1074,13 @@ async function ensureShaderLoaded(id, opts = {}) {
     await new Promise((r) => setTimeout(r, 40));
   }
   if (!state.session || state.sessionPoisoned || state.exporting) return false;
+  // A wedged worker chain gets a short leash (it's about to bounce to the
+  // main thread anyway); the main-thread session keeps the generous budget.
+  const loadTimeoutMs = state.workerMode ? 20000 : 45000;
   try {
     if ((await withTimeout(state.session.loaded_shader_id(), 15000, "loaded_shader_id")) === id) return true;
   } catch (err) {
+    state.lastShaderError = String(err);
     recordSessionFailure("loaded_shader_id", err);
     showError("Runtime Poisoned", formatPoisonBanner(String(err)));
     return false;
@@ -1110,7 +1115,7 @@ async function ensureShaderLoaded(id, opts = {}) {
     }
     state.currentStep = `load_shader_pack(${id})`;
     state.lastConsolePanic = null;
-    const metaJson = await withTimeout(state.session.load_shader_pack(id, bytes), 45000, "load_shader_pack");
+    const metaJson = await withTimeout(state.session.load_shader_pack(id, bytes), loadTimeoutMs, "load_shader_pack");
     state.shaderParamsMeta[id] = JSON.parse(metaJson);
     state.lastShaderError = null;
     state.loadingShader = null;
@@ -1127,7 +1132,12 @@ async function ensureShaderLoaded(id, opts = {}) {
       showError("CRT Shader Panic (WASM Reset Needed)", formatPoisonBanner(String(err)));
       return false;
     }
-    if (allowCompatFallback && state.adapterInfo?.mode === "webgl2-compat") {
+    // A timeout means the session/chain is wedged, not that this pack is
+    // incompatible — retrying more packs against it would just burn the
+    // same timeout per fallback (minutes of black screen). Fail fast with
+    // the cause; the boot-time worker bounce / renderNow breaker recover.
+    const wedged = String(err).includes("timed out");
+    if (allowCompatFallback && !wedged && state.adapterInfo?.mode === "webgl2-compat") {
       const failures = [`${id}: ${String(err).slice(0, 260)}`];
       for (const alt of pickShaderFallbackOrder(id)) {
         const ok = await ensureShaderLoaded(alt, { allowCompatFallback: false, silentError: true });
@@ -3484,9 +3494,22 @@ async function boot() {
     renderInspector();
 
     const initialShader = state.config.shader.preset;
+    let crtOk = true;
     if (state.config.shader.enabled && initialShader) {
       setLoading(true, `Loading CRT shader pack (${initialShader})...`);
-      await ensureShaderLoaded(initialShader, { allowCompatFallback: true });
+      crtOk = await ensureShaderLoaded(initialShader, { allowCompatFallback: true });
+    }
+    if (!crtOk && state.workerMode) {
+      // The worker's GL context refused or hung the pack — the same
+      // context whose first render times out on this machine. Swap to the
+      // proven main-thread renderer NOW and load the pack there, instead
+      // of limping CRT-less or burning minutes in fallback-shader retries.
+      if (await fallbackToMainThreadSession("shader load failed in worker")) {
+        state.config.shader.enabled = true;
+        state.config.shader.preset = initialShader;
+        setLoading(true, `Loading CRT shader pack (${initialShader})...`);
+        crtOk = await ensureShaderLoaded(initialShader, { allowCompatFallback: true });
+      }
     }
 
     setLoading(false);
