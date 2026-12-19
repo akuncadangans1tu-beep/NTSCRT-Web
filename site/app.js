@@ -49,6 +49,12 @@ const state = {
   activeTab: "shader",
   sourcePatternIdx: 0,
   sourceSize: { width: 960, height: 720 },
+  // Last still source pushed to the session (pattern / image bytes) —
+  // replayed after any session swap, because a fresh session has no source
+  // at all and Rust answers every render with "no source image loaded".
+  // Video frames are NOT cached here (the grabber reuses its buffer);
+  // finishSessionRebuild re-grabs those straight from the <video> element.
+  _lastSource: null,
   croppedSize: { width: 960, height: 720 },
   compareEnabled: false,
   compareSplit: 0.5,
@@ -689,8 +695,12 @@ async function renderNow(opts = {}) {
     try {
       const renderP = useMirror ? renderMirrorFrame(payload) : state.session.render(payload);
       // A worker render that never answers would wedge renderNowBusy and
-      // freeze every later input — time out and recover (catch below).
-      json = state.workerMode ? await withTimeout(renderP, 30000, "preview render") : await renderP;
+      // freeze every later input — time out and recover (catch below). The
+      // FIRST frame gets a short leash: a worker that won't answer quickly
+      // should bounce to the main-thread renderer in ~12 s, not sit black
+      // for 30 s; once a frame has succeeded the budget opens back up.
+      const renderTimeoutMs = state._workerRenderOk ? 30000 : 12000;
+      json = state.workerMode ? await withTimeout(renderP, renderTimeoutMs, "preview render") : await renderP;
     } catch (err) {
       if (attemptGpu) {
         // The GPU attempt failed outright (e.g. dead swapchain) — stay on
@@ -730,10 +740,11 @@ async function renderNow(opts = {}) {
       scheduleRender();
     }
   } catch (err) {
-    // The worker's FIRST frame failed (or the worker died before it): fall
-    // back to the proven main-thread session instead of leaving an error
-    // over a dead preview. Later failures keep the normal recovery paths.
-    if (state.workerMode && !state._workerRenderOk) {
+    // The worker's FIRST frame failed, the worker died before it, or a
+    // render timed out (a wedged RPC chain) — fall back to the proven
+    // main-thread session instead of leaving an error over a dead preview.
+    // Other failures keep the normal recovery paths.
+    if (state.workerMode && (!state._workerRenderOk || String(err).includes("timed out"))) {
       try {
         if (await fallbackToMainThreadSession(String(err).slice(0, 160))) return;
       } catch {
@@ -955,6 +966,23 @@ async function finishSessionRebuild() {
   state.sessionPoisoned = false;
   state.poisonStep = null;
   state.poisonCause = null;
+  // A swapped-in session has NO source image at all — Rust answers every
+  // render with "no source image loaded" until one lands. Re-seed whatever
+  // the preview was showing: video re-grabs straight from the <video>
+  // element (the grabber buffer isn't safe to cache), stills replay the
+  // bytes cached at their set_source_rgba sites. Same gap existed on the
+  // old GPU-rebuild path — this fixes both at once.
+  try {
+    let seeded = false;
+    if (state.video) seeded = pushCurrentVideoFrame(false);
+    if (!seeded && state._lastSource) {
+      state.session.set_source_rgba(state._lastSource.width, state._lastSource.height, state._lastSource.rgba);
+      state.session.reset_digital_state?.();
+      seeded = true;
+    }
+  } catch (err) {
+    console.warn("source re-seed after session swap failed:", err);
+  }
   const preset = state.config?.shader?.preset;
   if (state.config?.shader?.enabled && preset) {
     await ensureShaderLoaded(preset, { allowCompatFallback: true });
@@ -1046,7 +1074,7 @@ async function ensureShaderLoaded(id, opts = {}) {
   }
   if (!state.session || state.sessionPoisoned || state.exporting) return false;
   try {
-    if ((await state.session.loaded_shader_id()) === id) return true;
+    if ((await withTimeout(state.session.loaded_shader_id(), 15000, "loaded_shader_id")) === id) return true;
   } catch (err) {
     recordSessionFailure("loaded_shader_id", err);
     showError("Runtime Poisoned", formatPoisonBanner(String(err)));
@@ -1082,7 +1110,7 @@ async function ensureShaderLoaded(id, opts = {}) {
     }
     state.currentStep = `load_shader_pack(${id})`;
     state.lastConsolePanic = null;
-    const metaJson = await state.session.load_shader_pack(id, bytes);
+    const metaJson = await withTimeout(state.session.load_shader_pack(id, bytes), 45000, "load_shader_pack");
     state.shaderParamsMeta[id] = JSON.parse(metaJson);
     state.lastShaderError = null;
     state.loadingShader = null;
@@ -2916,6 +2944,7 @@ function loadSourcePattern(idx) {
   if (state.session && !state.sessionPoisoned && !state.exporting) {
     try {
       state.currentStep = `set_source_rgba(pattern:${idx})`;
+      state._lastSource = { width: pat.width, height: pat.height, rgba: pat.rgba };
       state.session.set_source_rgba(pat.width, pat.height, pat.rgba);
       state.session.reset_digital_state?.();
       scheduleRender();
@@ -2958,11 +2987,9 @@ async function loadImageFile(file) {
     const img = ctx.getImageData(0, 0, w, h);
     state.sourceSize = { width: w, height: h };
     state.currentStep = `set_source_rgba(file:${w}x${h})`;
-    state.session.set_source_rgba(
-      w,
-      h,
-      new Uint8Array(img.data.buffer, img.data.byteOffset, img.data.byteLength),
-    );
+    const rgba = new Uint8Array(img.data.buffer, img.data.byteOffset, img.data.byteLength);
+    state._lastSource = { width: w, height: h, rgba };
+    state.session.set_source_rgba(w, h, rgba);
     state.session.reset_digital_state?.();
     clearError();
     scheduleRender();
@@ -3403,7 +3430,18 @@ async function boot() {
       state.currentStep = "NtScrtSession.create";
       state.session = gateSession(await wasmMod.NtScrtSession.create("ntscrt-canvas"));
     }
-    state.adapterInfo = JSON.parse(await state.session.adapter_info_json());
+    try {
+      state.adapterInfo = JSON.parse(
+        await withTimeout(state.session.adapter_info_json(), 15000, "adapter info"),
+      );
+    } catch (infoErr) {
+      // __init answered but a later worker RPC went silent — recover by
+      // dropping to the main-thread session (finishSessionRebuild re-reads
+      // adapter info there); otherwise this is a real init failure.
+      if (!(state.workerMode && (await fallbackToMainThreadSession(`adapter info: ${String(infoErr).slice(0, 100)}`)))) {
+        throw infoErr;
+      }
+    }
     // bindEvents() ran before the session existed and left the GPU canvas
     // visible — re-apply now that the present path is known (worker mode
     // flips to the mirror canvas here; idempotent on the fallback path).
