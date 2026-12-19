@@ -1,6 +1,6 @@
 # NTSCRT Web (Stage 2 — Images + Video)
 
-A standalone **WebAssembly + WebGPU** (with automatic **WebGL2 + CPU WASM** fallback) port of the real **[`finnmckenty/NTSCRT`](https://github.com/finnmckenty/NTSCRT)** pipeline, packaged to drop cleanly into its own GitHub repository and deploy automatically via GitHub Pages.
+A standalone **WebAssembly + WebGPU** (with automatic **WebGL2 + CPU WASM** fallback) port of the real **[`finnmckenty/NTSCRT`](https://github.com/finnmckenty/NTSCRT)** pipeline, packaged to drop cleanly into its own GitHub repository and deploy automatically via GitHub Pages. The live preview runs inside a **Web Worker** with automatic main-thread fallback, and the app installs as a **PWA** with an offline shell.
 
 This is **not** standalone `ntsc-rs` and **not** a CSS/Canvas approximation. Every stage compiles and executes real upstream Rust and WGSL shader code in your browser:
 
@@ -47,13 +47,15 @@ git push -u origin main
 - **Included (Stage 1 + Stage 2):**
   - PNG / JPEG / WebP image loading (drag-and-drop or file picker) + built-in SMPTE / convergence test patterns
   - MP4 / WebM / MOV video import with native HTML5 `<video>` decode, live playback with audio, coalesced frame preview (caps at 960px on WebGL2 CPU mode to keep older GPUs responsive), frame-by-frame stepping (`←` / `→`), timeline scrub, Loop / Mute, FPS selector, In/Out trim (`I` / `O` or `[` / `]`), and keyboard `Space` play/pause
-  - Deterministic offline frame-by-frame **Export Video** via WebCodecs + vendored pure-ESM MIT muxers (`site/vendor/webm-muxer.mjs` & `site/vendor/mp4-muxer.mjs`): exact constant-FPS output (never drops frames even on slow CPU compatibility mode), progress + ETA + Cancel, optional original audio muxing (Opus in WebM / AAC in MP4), and automatic `MediaRecorder` real-time fallback if WebCodecs is unavailable. Output resolution is shaped solely by the **Aspect Ratio** setting — Source (original, native size), 16:9 / 4:3 / 1:1 / 9:16 / 21:9 presets, or a custom W:H ratio — composited as a letterbox (black bars, nothing cropped, never upscaled: the box is the smallest of that ratio containing the native render). Frames render in parallel across a worker pool — one NTSCRT session per CPU core on a private OffscreenCanvas, modeled on [ntsc-rs-web](https://github.com/ntsc-rs/ntsc-rs-web)'s effect-worker pool — with SIMD-enabled wasm (`+simd128`)
+  - Deterministic offline frame-by-frame **Export Video** via WebCodecs + vendored pure-ESM MIT muxers (`site/vendor/webm-muxer.mjs` & `site/vendor/mp4-muxer.mjs`): exact constant-FPS output (never drops frames even on slow CPU compatibility mode), progress + ETA + Cancel, optional original audio muxing (Opus in WebM / AAC in MP4), and automatic `MediaRecorder` real-time fallback if WebCodecs is unavailable. Output resolution is shaped solely by the **Aspect Ratio** setting — Source (original, native size), 16:9 / 4:3 / 1:1 / 9:16 / 21:9 presets, or a custom W:H ratio — composited as a letterbox (black bars, nothing cropped, never upscaled: the box is the smallest of that ratio containing the native render). Frames render in parallel across an export worker pool sized to the device — `min(CPU cores, memory tier)` where the tier is 1 worker on ≤2 GB RAM, 2 on ≤4 GB, and up to 6 beyond that — one NTSCRT session per worker on a private OffscreenCanvas, modeled on [ntsc-rs-web](https://github.com/ntsc-rs/ntsc-rs-web)'s effect-worker pool — with SIMD-enabled wasm (`+simd128`)
   - Real `finnmckenty/NTSCRT` math across every video frame (advancing `frame` and `glitch.time` per frame)
   - All 51 official `presets/*.json` bundled in CI, interactive Original / Processed split comparison, lossless PNG / Frame PNG export, and real `ntsc-rs` JSON import/export
   - Animated **GIF export** (vendored MIT `gifenc`; silent, with an honest size warning) alongside MP4/WebM
   - **Timeline keyframes** over video clips: whole-state snapshots (NTSC / Glitch / Digital / CRT params) at the playhead, interpolated with upstream `Timeline.swift` / `port/engine/src/timeline.rs` easing rules and applied to preview, WebCodecs exports, GIF, and the MediaRecorder fallback
   - **Screen Loop / Howlaround** multi-frame feedback (`wasm-crate/src/howl/`): upstream's 23 camera knobs, pose/screen geometry, and run-up plan, with the `howl.wgsl` camera + blur kernels ported to CPU (one path for WebGPU and WebGL2) and the TV ring fed through the same CRT chain every pass; `Screen Loop/` presets apply their camera settings
   - **Persistent inter-frame `DigitalVideoRenderer` state** across video frames and exports (a new source asset resets it)
+  - **Live preview in a Web Worker with self-healing fallback** (`site/preview-worker.js`): the preview's entire NTSCRT session runs inside a module worker on a private `OffscreenCanvas` and reaches the screen through a CPU-mirror readback (`putImageData`), so heavy CRT frames never block the main thread — the WASM module is compiled once at boot and shared with the worker as a ready-to-instantiate handle (no second compile on the critical path). If module workers / `OffscreenCanvas` are missing, or the worker crashes, times out, or wedges (watchdogs: init 20 s, first frame 12 s, later renders 30 s), the app tears the worker down, rebuilds the session on the main thread, and re-seeds the current source (paused video frame re-grabbed from the element, stills replayed from cache) so the preview comes back instead of dying on `no source image loaded`. A CRT pack that won't load disables CRT with a notice carrying the root cause instead of deadlocking the preview.
+  - **Installable PWA with an offline shell** (`site/sw.js` + `site/manifest.webmanifest`): app shell, wasm, preview worker, and manifests are precached for offline use; navigations are network-first (deploys appear immediately) with a cache fallback, all other same-origin assets stale-while-revalidate; 192/512 icons and `display: standalone`.
 - **Future scope:**
   - Screen Loop's camcorder counter (wasm has no font files — upstream also burns in none without a font) and the preview's green-dot drag pad
   - `crt-easymode` on phones (see caveats below)
@@ -103,6 +105,21 @@ git push -u origin main
   (slower preview, full feature parity including Compare). Returning to the
   tab retries the GPU canvas once, silently. Manual override lives in
   **Info → Present** (cycle: Auto → GPU canvas → CPU mirror).
+- **Notice: "Preview worker problem (…) — switched to the built-in main-thread renderer":**
+  this is the self-healing path, not an error. The preview worker didn't
+  answer its watchdog (init 20 s, first frame 12 s, later renders 30 s —
+  slow shader compile, lost context, crash, or a wedged RPC chain), so
+  the app terminated it, rebuilt the session on the main thread, and
+  re-seeded the source; the preview continues from there. A one-off
+  appearance is fine (expect a short pause first). If it shows up on
+  every load, send the exact notice text.
+- **Notice: "CRT shader could not load (…)":** CRT is switched off for
+  that session so the preview never deadlocks; the parenthesized text is
+  the root cause (timeout, HTTP status, or wasm error). Crop / Digital /
+  NTSC / Downscale / VCR / Glitch keep running — flip the CRT toggle
+  back on after fixing the cause, or reload. On WebGL2 a timed-out load
+  fails fast instead of retrying every fallback pack with the same
+  timeout.
 
 ## Performance notes
 
@@ -131,6 +148,15 @@ git push -u origin main
   size syncs through a `ResizeObserver` dirty flag instead of a layout read
   on every render, and the chroma meter's full-frame scan runs every 3rd
   frame in integer math.
+- **Slider drags render at interactive cost**: while any range slider is
+  dragged the preview drops to DPR 1 (quarter pixels), and NTSC/Digital
+  drags additionally cap the CPU stage at 640 px — the pointer-up settle
+  render restores full resolution and quality. Exports are never capped
+  by these limits.
+- **The heavy lifting happens off the main thread**: preview renders run
+  in the worker session (see the Scope section), keeping input, timeline
+  scrubbing, and the UI responsive during full-resolution CRT frames —
+  only the final `putImageData` blit runs on the main thread.
 
 ## Third-Party Notices & Licenses
 
