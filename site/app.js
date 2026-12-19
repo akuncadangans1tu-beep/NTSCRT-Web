@@ -582,7 +582,7 @@ function buildRenderPayload() {
     // webcam while the Digital stage is on (liveStageCapActive). Exports
     // ignore all of this (state.exporting guard + engine-side
     // want_cpu_out guard).
-    stage_cap: state.stageDragging || liveStageCapActive() ? 640 : 0,
+    stage_cap: state.stageDragging ? 640 : liveStageCapActive() ? 480 : 0,
   };
   // A pack that hasn't landed yet (background load) renders this frame
   // WITHOUT CRT instead of blocking the preview — the engine skips the
@@ -1372,6 +1372,11 @@ async function applyPreset(entry) {
         enabled: Boolean(preset.digital.enabled),
         values: { ...state.meta.digital_defaults, ...(preset.digital.values || {}) },
       };
+      // A frame index left over from a clip/export makes the first
+      // Digital render re-code up to 6 captures (the engine's named
+      // "changing a preset then freezes the tab" burst) — restart digital
+      // looks at 0. Live pushes overwrite this within a frame anyway.
+      base.frame = 0;
     }
     if (preset.ntsc) {
       base.ntsc = {
@@ -2850,6 +2855,16 @@ function pushWebcamFrame(renderImmediately = false) {
   const grabbed = state.videoGrabber.grab(v, previewMaxEdgeForMode());
   if (!grabbed) return false;
   state.sourceSize = { width: grabbed.width, height: grabbed.height };
+  // Advance the live clock like the video path does: the Digital codec
+  // needs a moving frame index (keyframe cadence instead of a frozen
+  // stream) and glitch.time drives time-based effects. Elapsed seconds
+  // since the camera started; applyPreset's frame resets are overwritten
+  // by the very next tick.
+  const now = performance.now();
+  if (state.webcam.startedAt == null) state.webcam.startedAt = now;
+  const t = (now - state.webcam.startedAt) / 1000;
+  state.config.frame = Math.round(t * 30);
+  if (state.config.glitch) state.config.glitch.time = t;
   try {
     state.currentStep = `set_source_rgba(webcam:${grabbed.width}x${grabbed.height})`;
     pushSourceCoalesced(grabbed.width, grabbed.height, grabbed.rgba);
