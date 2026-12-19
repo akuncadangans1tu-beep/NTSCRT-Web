@@ -552,6 +552,13 @@ function buildRenderPayload() {
     // this (engine-side want_cpu_out guard).
     stage_cap: state.stageDragging ? 640 : 0,
   };
+  // A pack that hasn't landed yet (background load) renders this frame
+  // WITHOUT CRT instead of blocking the preview — the engine skips the
+  // CRT stage whenever enabled=false (engine.rs `want_shader` filter).
+  // Exports never take this branch: renderNow blocks them until loaded.
+  if (cfg.shader?.enabled && cfg.shader.preset && !state.exporting && state.loadedShaderId !== cfg.shader.preset) {
+    cfg.shader = { ...cfg.shader, enabled: false };
+  }
   if (state.stageDragging) state._stageCapUsed = true;
   // Timeline keyframes overlay the animated values at the playhead
   // (stills have no playhead — state.timelineT stays null there).
@@ -604,6 +611,24 @@ document.addEventListener("pointerup", endStageDrag, true);
 document.addEventListener("pointercancel", endStageDrag, true);
 window.addEventListener("blur", endStageDrag);
 
+// The pack for `preset` couldn't load: turn CRT off so neither the
+// preview nor exports ever deadlock on it, and say why — the notice
+// carries the root cause because a successful later render's
+// clearError() would wipe a banner. Guarded so a later preset switch
+// (or an already-disabled CRT) isn't clobbered.
+function disableCrtAfterLoadFailure(preset) {
+  const sh = state.config?.shader;
+  if (!sh?.enabled || (preset && sh.preset !== preset)) return;
+  sh.enabled = false;
+  sh.preset = null;
+  updateTabDots();
+  const cause = state.lastShaderError ? ` (${String(state.lastShaderError).slice(0, 180)})` : "";
+  showNotice(
+    `CRT shader could not load${cause} — the preview continues without it (Crop / Digital / NTSC / Downscale / VCR / Glitch unaffected).`,
+    12000,
+  );
+}
+
 async function renderNow(opts = {}) {
   const allowDuringExport = Boolean(opts.allowDuringExport);
   if (!state.session || !state.config || state.sessionPoisoned || (state.exporting && !allowDuringExport)) return;
@@ -624,31 +649,30 @@ async function renderNow(opts = {}) {
   state._renderPending = false;
   state.renderNowBusy = true;
   try {
-  // Wait briefly if the requested CRT shader pack is still downloading/compiling.
-  // The loaded id comes from the main-thread cache — no per-frame worker
-  // RPC before every drag frame; ensureShaderLoaded still verifies against
-  // the session itself when the cache misses (and repopulates it).
+  // The CRT pack must be loaded before a frame can include it — but the
+  // interactive preview never waits: an unloaded pack renders this frame
+  // WITHOUT CRT (buildRenderPayload override) while the load runs in the
+  // background, so first paint and slider response never block on a
+  // shader fetch + compile. Exports are the exception: their output must
+  // never ship CRT-less, so they block until the pack lands.
   if (state.config.shader.enabled && state.config.shader.preset) {
-    const loadedId = state.loadedShaderId;
-    if (loadedId !== state.config.shader.preset) {
-      if (state.loadingShader) return; // load already in flight
-      const ok = await ensureShaderLoaded(state.config.shader.preset, {
-        allowCompatFallback: true,
-      });
-      if (!ok) {
-        // Never deadlock the preview on a shader load: render without CRT
-        // and say so (Crop/Digital/NTSC/Downscale/VCR/Glitch unaffected).
-        state.config.shader.enabled = false;
-        state.config.shader.preset = null;
-        updateTabDots();
-        const cause = state.lastShaderError ? ` (${String(state.lastShaderError).slice(0, 180)})` : "";
-        showNotice(
-          `CRT shader could not load${cause} — the preview continues without it (Crop / Digital / NTSC / Downscale / VCR / Glitch unaffected).`,
-          12000,
-        );
-        // fall through and render now
+    const wanted = state.config.shader.preset;
+    if (state.loadedShaderId !== wanted) {
+      if (state.loadingShader) {
+        if (opts.allowDuringExport) return; // export waits for the in-flight load
+      } else if (opts.allowDuringExport) {
+        const ok = await ensureShaderLoaded(wanted, { allowCompatFallback: true });
+        if (ok) return; // success schedules the next render
+        disableCrtAfterLoadFailure(wanted);
+        // fall through and render without CRT
       } else {
-        return; // ensureShaderLoaded scheduled the next render
+        // Interactive: start the load in the background, paint this frame now.
+        void ensureShaderLoaded(wanted, { allowCompatFallback: true })
+          .then((ok) => {
+            if (!ok) disableCrtAfterLoadFailure(wanted);
+          })
+          .catch(() => {});
+        // fall through — the payload renders without CRT until the pack lands
       }
     }
   }
@@ -1077,6 +1101,16 @@ function pickShaderFallbackOrder(excludeId) {
 async function ensureShaderLoaded(id, opts = {}) {
   const { allowCompatFallback = false, silentError = false } = opts;
   if (!id || !state.session || state.sessionPoisoned || state.exporting) return false;
+  // Same pack already loading elsewhere (boot's background kick vs an
+  // export start): wait for that attempt instead of double-compiling.
+  while (state.loadingShader === id && !state.sessionPoisoned && !state.exporting) {
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  // Register the load SYNCHRONOUSLY, before the first session await —
+  // renderNow's background kick and boot's kick must never double-load
+  // the same pack. Every clear below is ownership-checked (=== id) so a
+  // newer registration for a different preset isn't wiped by this one.
+  state.loadingShader = id;
   // The wasm session borrow may be held by a mirror readback / export /
   // Screen Loop frame — wait it out rather than tripping wasm-bindgen's
   // re-entrancy guard on loaded_shader_id.
@@ -1084,16 +1118,21 @@ async function ensureShaderLoaded(id, opts = {}) {
   while (sessionBusy() && busyWaits++ < 250) {
     await new Promise((r) => setTimeout(r, 40));
   }
-  if (!state.session || state.sessionPoisoned || state.exporting) return false;
+  if (!state.session || state.sessionPoisoned || state.exporting) {
+    if (state.loadingShader === id) state.loadingShader = null;
+    return false;
+  }
   // A wedged worker chain gets a short leash (it's about to bounce to the
   // main thread anyway); the main-thread session keeps the generous budget.
   const loadTimeoutMs = state.workerMode ? 20000 : 45000;
   try {
     if ((await withTimeout(state.session.loaded_shader_id(), 15000, "loaded_shader_id")) === id) {
       state.loadedShaderId = id;
+      if (state.loadingShader === id) state.loadingShader = null;
       return true;
     }
   } catch (err) {
+    if (state.loadingShader === id) state.loadingShader = null;
     state.lastShaderError = String(err);
     recordSessionFailure("loaded_shader_id", err);
     showError("Runtime Poisoned", formatPoisonBanner(String(err)));
@@ -1101,6 +1140,7 @@ async function ensureShaderLoaded(id, opts = {}) {
   }
   const entry = state.shaderManifest?.shaders?.find((s) => s.id === id);
   if (!entry || entry.status !== "ok" || !entry.file) {
+    if (state.loadingShader === id) state.loadingShader = null;
     state.lastShaderError = `missing from manifest (${entry?.error || "unavailable"})`;
     if (!silentError) {
       showError(
@@ -1110,7 +1150,6 @@ async function ensureShaderLoaded(id, opts = {}) {
     }
     return false;
   }
-  state.loadingShader = id;
   try {
     let bytes = state.shaderPacksCache[id];
     if (!bytes) {
@@ -1124,7 +1163,7 @@ async function ensureShaderLoaded(id, opts = {}) {
       await new Promise((r) => setTimeout(r, 40));
     }
     if (state.sessionPoisoned || state.exporting) {
-      state.loadingShader = null;
+      if (state.loadingShader === id) state.loadingShader = null;
       return false;
     }
     state.currentStep = `load_shader_pack(${id})`;
@@ -1133,13 +1172,13 @@ async function ensureShaderLoaded(id, opts = {}) {
     state.shaderParamsMeta[id] = JSON.parse(metaJson);
     state.loadedShaderId = id;
     state.lastShaderError = null;
-    state.loadingShader = null;
+    if (state.loadingShader === id) state.loadingShader = null;
     clearError();
     if (state.activeTab === "shader") renderInspector();
     scheduleRender();
     return true;
   } catch (err) {
-    state.loadingShader = null;
+    if (state.loadingShader === id) state.loadingShader = null;
     state.lastShaderError = String(err);
     recordSessionFailure(`load_shader_pack(${id})`, err);
     // Never retry additional shader loads against a poisoned WASM RefCell.
@@ -2815,6 +2854,13 @@ async function runVideoExport() {
   const keepAudio = $("vexp-audio").checked;
   const { inTime, outTime } = getExportClipBounds();
 
+  // Exported frames render through the preview session as a fallback (and
+  // the MediaRecorder path uses it directly) — never start CRT-less while
+  // the pack is still loading in the background.
+  if (state.config.shader.enabled && state.config.shader.preset && state.loadedShaderId !== state.config.shader.preset) {
+    const ok = await ensureShaderLoaded(state.config.shader.preset, { allowCompatFallback: true });
+    if (!ok) disableCrtAfterLoadFailure(state.config.shader.preset);
+  }
   const abort = new AbortController();
   state.videoAbort = abort;
   state.exporting = true;
@@ -3033,6 +3079,12 @@ async function loadImageFile(file) {
 
 async function exportPng() {
   if (!state.session || !state.config || state.sessionPoisoned || state.exporting) return;
+  // A PNG must never ship CRT-less while the pack is still loading —
+  // wait for it (or disable CRT with a notice if it truly can't load).
+  if (state.config.shader.enabled && state.config.shader.preset && state.loadedShaderId !== state.config.shader.preset) {
+    const ok = await ensureShaderLoaded(state.config.shader.preset, { allowCompatFallback: true });
+    if (!ok) disableCrtAfterLoadFailure(state.config.shader.preset);
+  }
   const btn = $("btn-export");
   state.exporting = true;
   btn.disabled = true;
@@ -3511,28 +3563,32 @@ async function boot() {
     renderPresetList();
     renderInspector();
 
-    const initialShader = state.config.shader.preset;
-    let crtOk = true;
-    if (state.config.shader.enabled && initialShader) {
-      setLoading(true, `Loading CRT shader pack (${initialShader})...`);
-      crtOk = await ensureShaderLoaded(initialShader, { allowCompatFallback: true });
-    }
-    if (!crtOk && state.workerMode) {
-      // The worker's GL context refused or hung the pack — the same
-      // context whose first render times out on this machine. Swap to the
-      // proven main-thread renderer NOW and load the pack there, instead
-      // of limping CRT-less or burning minutes in fallback-shader retries.
-      if (await fallbackToMainThreadSession("shader load failed in worker")) {
-        state.config.shader.enabled = true;
-        state.config.shader.preset = initialShader;
-        setLoading(true, `Loading CRT shader pack (${initialShader})...`);
-        crtOk = await ensureShaderLoaded(initialShader, { allowCompatFallback: true });
-      }
-    }
-
+    // FIRST PAINT NOW — the CRT pack compiles in the background. Frames
+    // render without CRT until it lands (payload override), so the
+    // preview appears immediately instead of waiting out the shader fetch
+    // + librashader compile (the longest boot step after wasm itself).
     setLoading(false);
     updateTabDots();
     scheduleRender();
+
+    const initialShader = state.config.shader.preset;
+    if (state.config.shader.enabled && initialShader) {
+      void (async () => {
+        let crtOk = await ensureShaderLoaded(initialShader, { allowCompatFallback: true });
+        if (!crtOk && state.workerMode) {
+          // The worker's GL context refused or hung the pack — swap to the
+          // main-thread renderer and load there (the proven path on this
+          // machine), instead of limping CRT-less or burning minutes in
+          // fallback-shader retries.
+          if (await fallbackToMainThreadSession("shader load failed in worker")) {
+            state.config.shader.enabled = true;
+            state.config.shader.preset = initialShader;
+            crtOk = await ensureShaderLoaded(initialShader, { allowCompatFallback: true });
+          }
+        }
+        if (!crtOk) disableCrtAfterLoadFailure(initialShader);
+      })().catch((err) => console.warn("background CRT load failed:", err));
+    }
   } catch (err) {
     setLoading(false);
     showError("Initialization Failed", String(err));
