@@ -22,7 +22,7 @@ import {
   shaderSections,
 } from "./param-ui.js";
 import { EASINGS, applyEval, evaluateTimeline } from "./timeline.js";
-import { gateSession, sessionBusy, setSessionFlushHandler } from "./session-gate.js";
+import { gateSession, sessionBusy, setSessionFlushHandler, resetSessionGate } from "./session-gate.js";
 
 // Offline shell (works like ntsc-rs-web's Workbox PWA): sw.js precaches
 // the app + wasm on install and serves stale-while-revalidate afterwards,
@@ -898,6 +898,11 @@ function createPreviewSessionProxy(worker) {
 // wedge boot, a render, or a rebuild (the callers fall back to the
 // main-thread session instead).
 function withTimeout(p, ms, label) {
+  // Sync session calls on the main-thread session (loaded_shader_id,
+  // load_shader_pack, adapter_info_json return raw values, not promises) —
+  // resolve them as-is instead of crashing on `p.then`. Thenables keep the
+  // full timeout behavior (worker RPCs, init, renders).
+  if (p == null || typeof p.then !== "function") return Promise.resolve(p);
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms} ms`)), ms);
     p.then(
@@ -978,7 +983,14 @@ async function fallbackToMainThreadSession(reason) {
     return false;
   }
   applyPresentModeUI();
-  await finishSessionRebuild();
+  try {
+    await finishSessionRebuild();
+  } catch (err) {
+    // The session swap already succeeded — a failed adapter-info read or
+    // pack reload here must not abort the fallback (the boot IIFE retries
+    // the pack against the fresh session itself).
+    console.warn("post-fallback rebuild step failed:", err);
+  }
   // The main-thread session gets a clean wedge budget — without this the
   // old worker-side backoff counters would block every future retry.
   state._busyRetries = 0;
@@ -995,6 +1007,11 @@ async function fallbackToMainThreadSession(reason) {
 // Shared tail of both rebuild paths: re-read adapter info, clear the poison
 // bookkeeping, and reload the active CRT pack against the fresh session.
 async function finishSessionRebuild() {
+  // The old session object is gone: holds and deferred calls recorded
+  // against it point at a borrow that will never release. Reset the gate
+  // so a stuck hold can't brick the fresh session (stale releases from the
+  // dead object are ignored via the generation counter).
+  resetSessionGate();
   state.adapterInfo = JSON.parse(await state.session.adapter_info_json());
   // Fresh session object: whatever pack the OLD session held is gone —
   // drop the cache so renders re-verify (and the load below repopulates).
@@ -1098,6 +1115,52 @@ function pickShaderFallbackOrder(excludeId) {
   return ordered.filter((id) => id !== excludeId);
 }
 
+// Wait until no async wasm call holds the session borrow, then run `fn`
+// synchronously inside that idle window. A sync wasm call must never start
+// mid-hold — wasm-bindgen throws "recursive use of an object" and the
+// caller's frame dies. The loop only ever falls through while the session
+// IS idle (an expiring bounded wait used to fall through mid-hold), and
+// because `fn` runs in the same synchronous stretch as the final idle
+// check, no timer/rAF can slip a new hold in between.
+// Returns:
+//   { ok:false }                     — session gone / poisoned / exporting
+//   { ok:true, recovered:true, value } — hold never freed: session rebuilt;
+//                                      value = whether pack `id` is loaded
+//   { ok:true, value }               — fn ran; value = fn's return (sync
+//                                      value or promise — await it outside)
+async function waitForIdleThenRun(id, fn, opts = {}) {
+  const { recover = true } = opts;
+  let busyMs = 0;
+  while (sessionBusy()) {
+    if (!state.session || state.sessionPoisoned || state.exporting) {
+      if (state.loadingShader === id) state.loadingShader = null;
+      return { ok: false };
+    }
+    if (busyMs >= 20000) {
+      if (state.loadingShader === id) state.loadingShader = null;
+      if (!recover) return { ok: false };
+      // A hold that outlives 20 s is wedged (a live session shows idle
+      // gaps between frames within milliseconds) — rebuild instead of
+      // re-entering the borrowed object.
+      recordSessionFailure("session idle wait", new Error("async wasm hold stuck >20 s"));
+      showNotice("Preview renderer unresponsive — rebuilding the session…", 9000);
+      try {
+        await rebuildSessionAfterGpuFailure();
+      } catch (err) {
+        console.warn("session recovery rebuild failed:", err);
+      }
+      return { ok: true, recovered: true, value: state.loadedShaderId === id };
+    }
+    busyMs += 8;
+    await new Promise((r) => setTimeout(r, 8));
+  }
+  if (!state.session || state.sessionPoisoned || state.exporting) {
+    if (state.loadingShader === id) state.loadingShader = null;
+    return { ok: false };
+  }
+  return { ok: true, value: fn() };
+}
+
 async function ensureShaderLoaded(id, opts = {}) {
   const { allowCompatFallback = false, silentError = false } = opts;
   if (!id || !state.session || state.sessionPoisoned || state.exporting) return false;
@@ -1113,20 +1176,18 @@ async function ensureShaderLoaded(id, opts = {}) {
   state.loadingShader = id;
   // The wasm session borrow may be held by a mirror readback / export /
   // Screen Loop frame — wait it out rather than tripping wasm-bindgen's
-  // re-entrancy guard on loaded_shader_id.
-  let busyWaits = 0;
-  while (sessionBusy() && busyWaits++ < 250) {
-    await new Promise((r) => setTimeout(r, 40));
-  }
-  if (!state.session || state.sessionPoisoned || state.exporting) {
-    if (state.loadingShader === id) state.loadingShader = null;
-    return false;
-  }
+  // re-entrancy guard on loaded_shader_id (see waitForIdleThenRun).
+  const pre = await waitForIdleThenRun(id, () => state.session.loaded_shader_id());
+  if (!pre.ok) return false;
+  if (pre.recovered) return pre.value;
   // A wedged worker chain gets a short leash (it's about to bounce to the
   // main thread anyway); the main-thread session keeps the generous budget.
   const loadTimeoutMs = state.workerMode ? 20000 : 45000;
   try {
-    if ((await withTimeout(state.session.loaded_shader_id(), 15000, "loaded_shader_id")) === id) {
+    // Sync on the main-thread session (undefined = pack not loaded yet), a
+    // worker RPC promise in worker mode — withTimeout resolves both.
+    const curId = await withTimeout(pre.value, 15000, "loaded_shader_id");
+    if (curId === id) {
       state.loadedShaderId = id;
       if (state.loadingShader === id) state.loadingShader = null;
       return true;
@@ -1135,7 +1196,14 @@ async function ensureShaderLoaded(id, opts = {}) {
     if (state.loadingShader === id) state.loadingShader = null;
     state.lastShaderError = String(err);
     recordSessionFailure("loaded_shader_id", err);
-    showError("Runtime Poisoned", formatPoisonBanner(String(err)));
+    // Only a real wasm trap poisons the runtime; a re-entrancy throw is a
+    // recoverable JS-side guard (see isWasmPoisonError) — don't tell the
+    // user to refresh a session that still works.
+    if (state.sessionPoisoned) {
+      showError("Runtime Poisoned", formatPoisonBanner(String(err)));
+    } else {
+      console.warn("loaded_shader_id pre-check failed:", err);
+    }
     return false;
   }
   const entry = state.shaderManifest?.shaders?.find((s) => s.id === id);
@@ -1158,17 +1226,14 @@ async function ensureShaderLoaded(id, opts = {}) {
       bytes = new Uint8Array(await resp.arrayBuffer());
       state.shaderPacksCache[id] = bytes;
     }
-    busyWaits = 0;
-    while (sessionBusy() && busyWaits++ < 250) {
-      await new Promise((r) => setTimeout(r, 40));
-    }
-    if (state.sessionPoisoned || state.exporting) {
-      if (state.loadingShader === id) state.loadingShader = null;
-      return false;
-    }
-    state.currentStep = `load_shader_pack(${id})`;
-    state.lastConsolePanic = null;
-    const metaJson = await withTimeout(state.session.load_shader_pack(id, bytes), loadTimeoutMs, "load_shader_pack");
+    const run = await waitForIdleThenRun(id, () => {
+      state.currentStep = `load_shader_pack(${id})`;
+      state.lastConsolePanic = null;
+      return state.session.load_shader_pack(id, bytes);
+    });
+    if (!run.ok) return false;
+    if (run.recovered) return run.value;
+    const metaJson = await withTimeout(run.value, loadTimeoutMs, "load_shader_pack");
     state.shaderParamsMeta[id] = JSON.parse(metaJson);
     state.loadedShaderId = id;
     state.lastShaderError = null;
@@ -1802,6 +1867,9 @@ async function updateChromaMeter() {
   // Never hold renderNowBusy for debug readouts mid-drag: the settle
   // render repaints them the moment the pointer is released.
   if (state.sliderDragging || state.stageDragging) return;
+  // The meter/probes are sync wasm reads — never fire them while an async
+  // call holds the borrow (the re-entrancy guard would throw mid-read).
+  if (sessionBusy()) return;
   // Debug readout — 4 Hz is plenty and saves two wasm calls + a DOM write
   // on every video frame.
   const now = performance.now();
@@ -1829,16 +1897,23 @@ function runNtscBisect() {
   out.textContent = " running bisect (a few seconds)…";
   setTimeout(async () => {
     // Bisect is a long sync wasm call — never start it while an async call
-    // holds the session borrow (re-entrancy guard would throw).
-    let busyWaits = 0;
-    while (sessionBusy() && busyWaits++ < 250) {
-      await new Promise((r) => setTimeout(r, 40));
+    // holds the session borrow (re-entrancy guard would throw). Debug tool:
+    // if the session never frees, skip instead of rebuilding it.
+    const run = await waitForIdleThenRun(
+      null,
+      () =>
+        state.session.ntsc_bisect(
+          JSON.stringify(state.config.ntsc.settings),
+          Number(state.config.frame ?? 0)
+        ),
+      { recover: false },
+    );
+    if (!run.ok) {
+      out.textContent = "bisect skipped — the session is busy; try again in a moment.";
+      return;
     }
     try {
-      const json = await state.session.ntsc_bisect(
-        JSON.stringify(state.config.ntsc.settings),
-        Number(state.config.frame ?? 0)
-      );
+      const json = await withTimeout(run.value, 60000, "ntsc bisect");
       const rows = JSON.parse(json);
       const base = rows.find((r) => r.label === "baseline")?.iq ?? 0;
       const threshold = Math.max(base * 2, 30);
