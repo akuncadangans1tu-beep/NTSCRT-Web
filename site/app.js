@@ -98,6 +98,10 @@ const state = {
   // still works — it snapshots the current session frame.
   webcam: null, // { stream, video, handle, rvfc, lastPush }
   webcamFrameBusy: false,
+  // Worker-mode source coalescing: at most ONE set_source_rgba in flight
+  // (see pushSourceCoalesced) so a busy worker can't accumulate a frame
+  // backlog.
+  _srcPushInFlight: false,
 
   // Preview present policy: "auto" (default — probe the GPU canvas and fall
   // back to the CPU mirror when it isn't compositing), "gpu" or "cpu" forced
@@ -1027,6 +1031,9 @@ async function finishSessionRebuild() {
   // Fresh session object: whatever pack the OLD session held is gone —
   // drop the cache so renders re-verify (and the load below repopulates).
   state.loadedShaderId = null;
+  // The old session's in-flight source RPC (if any) is dead with it —
+  // a stuck flag would otherwise block every future coalesced push.
+  state._srcPushInFlight = false;
   state.sessionPoisoned = false;
   state.poisonStep = null;
   state.poisonCause = null;
@@ -1239,12 +1246,17 @@ async function ensureShaderLoaded(id, opts = {}) {
       state.shaderPacksCache[id] = bytes;
     }
     const run = await waitForIdleThenRun(id, () => {
+      // Rapid preset switching: a newer ensure owns the registration now —
+      // don't compile a pack the user already switched away from (every
+      // compile blocks the worker's render loop for seconds).
+      if (state.loadingShader !== id) return null;
       state.currentStep = `load_shader_pack(${id})`;
       state.lastConsolePanic = null;
       return state.session.load_shader_pack(id, bytes);
     });
     if (!run.ok) return false;
     if (run.recovered) return run.value;
+    if (run.value == null) return false; // superseded by a newer preset click
     const metaJson = await withTimeout(run.value, loadTimeoutMs, "load_shader_pack");
     state.shaderParamsMeta[id] = JSON.parse(metaJson);
     state.loadedShaderId = id;
@@ -1393,10 +1405,13 @@ async function applyPreset(entry) {
 
     renderPresetList();
     renderInspector();
+    // Repaint with the new look NOW: if the CRT pack differs it loads in
+    // the background and frames render without CRT until it lands (same
+    // contract as boot), so switching effects never waits out a compile.
+    scheduleRender();
     if (base.shader.enabled && base.shader.preset) {
       await ensureShaderLoaded(base.shader.preset, { allowCompatFallback: true });
     }
-    scheduleRender();
   } catch (err) {
     showError("Preset Load Failed", `${entry.name}: ${err}`);
   }
@@ -2682,6 +2697,29 @@ function updateVideoTransportUI() {
   updateTrimBarUI();
 }
 
+// Worker-mode coalescing for per-frame source pushes: the worker's event
+// loop blocks for seconds during a pack compile, and every posted frame
+// piles up behind it — a 30 fps webcam would queue ~90 full RGBA frames
+// and burst-decode them all when the worker wakes. Keep at most ONE push
+// in flight: catch-up becomes latest-frame-wins instead of a backlog.
+// Main-thread sessions push directly (they never queue).
+function pushSourceCoalesced(w, h, rgba) {
+  if (!state.workerMode) {
+    state.session.set_source_rgba(w, h, rgba);
+    return;
+  }
+  if (state._srcPushInFlight) return;
+  state._srcPushInFlight = true;
+  Promise.resolve(state.session.set_source_rgba(w, h, rgba)).then(
+    () => {
+      state._srcPushInFlight = false;
+    },
+    () => {
+      state._srcPushInFlight = false;
+    },
+  );
+}
+
 function pushCurrentVideoFrame(renderImmediately = false) {
   if (!state.video || !state.session || state.sessionPoisoned || state.exporting) return false;
   const v = state.video.video;
@@ -2704,7 +2742,7 @@ function pushCurrentVideoFrame(renderImmediately = false) {
 
   try {
     state.currentStep = `set_source_rgba(video:${grabbed.width}x${grabbed.height}@f${frameIdx})`;
-    state.session.set_source_rgba(grabbed.width, grabbed.height, grabbed.rgba);
+    pushSourceCoalesced(grabbed.width, grabbed.height, grabbed.rgba);
     state.videoLastRenderedTime = t;
     if (renderImmediately) {
       renderNow();
@@ -2797,7 +2835,7 @@ function pushWebcamFrame(renderImmediately = false) {
   state.sourceSize = { width: grabbed.width, height: grabbed.height };
   try {
     state.currentStep = `set_source_rgba(webcam:${grabbed.width}x${grabbed.height})`;
-    state.session.set_source_rgba(grabbed.width, grabbed.height, grabbed.rgba);
+    pushSourceCoalesced(grabbed.width, grabbed.height, grabbed.rgba);
     if (renderImmediately) renderNow();
     else scheduleRender();
     return true;
@@ -2818,9 +2856,10 @@ function scheduleWebcamTick() {
   const vid = state.webcam.video;
   const step = () => {
     if (!state.webcam) return;
-    // ~30 fps cap — plenty for a live look, kind to CPU-compat devices.
+    // ~30 fps cap — 30 ms sits safely under a 30 fps camera's 33.3 ms
+    // frame spacing (no jitter drops) while still capping 60 fps sources.
     const now = performance.now();
-    if (!state.webcamFrameBusy && !state.exporting && now - state.webcam.lastPush >= 33) {
+    if (!state.webcamFrameBusy && !state.exporting && now - state.webcam.lastPush >= 30) {
       state.webcam.lastPush = now;
       state.webcamFrameBusy = true;
       pushWebcamFrame(true);
