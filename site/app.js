@@ -61,6 +61,11 @@ const state = {
   shaderParamsMeta: {},
   shaderPacksCache: {},
   loadingShader: null,
+  // Id of the CRT pack the CURRENT session has loaded, cached on the main
+  // thread so slider-drag renders skip the per-frame loaded_shader_id RPC
+  // round-trip. Set on every successful load; nulled on every session swap
+  // (finishSessionRebuild) so a fresh session re-verifies authoritatively.
+  loadedShaderId: null,
   renderQueued: false,
   exporting: false,
   sessionPoisoned: false,
@@ -487,6 +492,14 @@ async function renderMirrorFrame(payload) {
 function scheduleRender() {
   updateTabDots();
   if (!state.session || state.renderQueued) return;
+  // Slider drag: start the render NOW instead of waiting for the next
+  // animation frame — every avoided hop (up to ~16 ms) shows up directly
+  // as slider latency. renderNowBusy coalesces ticks; the finishing
+  // render's pending branch comes straight back here for the next frame.
+  if (state.sliderDragging) {
+    renderNow();
+    return;
+  }
   state.renderQueued = true;
   requestAnimationFrame(() => {
     state.renderQueued = false;
@@ -562,14 +575,14 @@ const CPU_STAGE_SLIDER = 'input[type="range"][data-stage="cpu"]';
 function endStageDrag() {
   if (!state.sliderDragging && !state.stageDragging) return;
   // One settle render restores everything the drag reduced: full
-  // device-pixel-ratio (always) and the 640px CPU stage (NTSC/Digital).
-  const settle = state._dprUsed || state._stageCapUsed;
+  // device-pixel-ratio (always) and the 640px CPU stage (NTSC/Digital) —
+  // and repaints the stats strip / chroma readouts the drag skipped.
   state.sliderDragging = false;
   state.stageDragging = false;
   state._stageCapUsed = false;
   state._dprUsed = false;
   state._stageDirty = true;
-  if (settle) scheduleRender();
+  scheduleRender();
 }
 
 document.addEventListener(
@@ -612,16 +625,11 @@ async function renderNow(opts = {}) {
   state.renderNowBusy = true;
   try {
   // Wait briefly if the requested CRT shader pack is still downloading/compiling.
+  // The loaded id comes from the main-thread cache — no per-frame worker
+  // RPC before every drag frame; ensureShaderLoaded still verifies against
+  // the session itself when the cache misses (and repopulates it).
   if (state.config.shader.enabled && state.config.shader.preset) {
-    let loadedId = null;
-    try {
-      state.currentStep = "loaded_shader_id";
-      loadedId = await state.session.loaded_shader_id();
-    } catch (err) {
-      recordSessionFailure(state.currentStep, err);
-      showError("Runtime Poisoned", formatPoisonBanner(String(err)));
-      return;
-    }
+    const loadedId = state.loadedShaderId;
     if (loadedId !== state.config.shader.preset) {
       if (state.loadingShader) return; // load already in flight
       const ok = await ensureShaderLoaded(state.config.shader.preset, {
@@ -719,7 +727,7 @@ async function renderNow(opts = {}) {
     state._gpuSessionRebuilt = false;
     // Skip the per-render DOM write while a slider drag owns the thread —
     // the settle render repaints the strip with final numbers anyway.
-    if (!state.stageDragging) updatePipelineStrip(stats);
+    if (!state.sliderDragging && !state.stageDragging) updatePipelineStrip(stats);
     // Present-health tracking for auto mode.
     if (attemptGpu) {
       requestAnimationFrame(() => {
@@ -964,6 +972,9 @@ async function fallbackToMainThreadSession(reason) {
 // bookkeeping, and reload the active CRT pack against the fresh session.
 async function finishSessionRebuild() {
   state.adapterInfo = JSON.parse(await state.session.adapter_info_json());
+  // Fresh session object: whatever pack the OLD session held is gone —
+  // drop the cache so renders re-verify (and the load below repopulates).
+  state.loadedShaderId = null;
   state.sessionPoisoned = false;
   state.poisonStep = null;
   state.poisonCause = null;
@@ -1078,7 +1089,10 @@ async function ensureShaderLoaded(id, opts = {}) {
   // main thread anyway); the main-thread session keeps the generous budget.
   const loadTimeoutMs = state.workerMode ? 20000 : 45000;
   try {
-    if ((await withTimeout(state.session.loaded_shader_id(), 15000, "loaded_shader_id")) === id) return true;
+    if ((await withTimeout(state.session.loaded_shader_id(), 15000, "loaded_shader_id")) === id) {
+      state.loadedShaderId = id;
+      return true;
+    }
   } catch (err) {
     state.lastShaderError = String(err);
     recordSessionFailure("loaded_shader_id", err);
@@ -1117,6 +1131,7 @@ async function ensureShaderLoaded(id, opts = {}) {
     state.lastConsolePanic = null;
     const metaJson = await withTimeout(state.session.load_shader_pack(id, bytes), loadTimeoutMs, "load_shader_pack");
     state.shaderParamsMeta[id] = JSON.parse(metaJson);
+    state.loadedShaderId = id;
     state.lastShaderError = null;
     state.loadingShader = null;
     clearError();
@@ -1745,6 +1760,9 @@ function renderNtscTab(root) {
 async function updateChromaMeter() {
   const el = document.getElementById("ntsc-debug-meter");
   if (!el || !state.session) return;
+  // Never hold renderNowBusy for debug readouts mid-drag: the settle
+  // render repaints them the moment the pointer is released.
+  if (state.sliderDragging || state.stageDragging) return;
   // Debug readout — 4 Hz is plenty and saves two wasm calls + a DOM write
   // on every video frame.
   const now = performance.now();
