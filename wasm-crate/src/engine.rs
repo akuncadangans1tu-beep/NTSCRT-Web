@@ -391,6 +391,15 @@ pub struct WebEngine {
 
     // Loaded CRT shader pack (`librashader-runtime-wgpu` WGPU/WGSL).
     chain: Option<LoadedChain>,
+    // Compiled packs retained across loads: switching back to a pack that
+    // already compiled this session is a pointer swap instead of a full
+    // librashader recompile — a recompile blocks the worker's render loop
+    // for seconds and was the recurring cost of "switch effect → preview
+    // freezes". The ACTIVE pack lives in `chain`; every other compiled
+    // pack lives here (at most the 7 known packs). Shader parameters are
+    // re-applied from config on every render, so a swapped-in chain is
+    // safe.
+    shader_cache: HashMap<String, LoadedChain>,
 
     // Screen Loop (Howlaround) feedback state; see the howl_* methods.
     howl: Option<HowlState>,
@@ -1117,6 +1126,7 @@ impl WebEngine {
             digital_renderer: DigitalVideoRenderer::new(),
             digital_crop_key: String::new(),
             chain: None,
+            shader_cache: HashMap::new(),
             howl: None,
             howl_scene: None,
             howl_scene_id: 0,
@@ -1809,6 +1819,23 @@ impl WebEngine {
 
     pub fn load_shader_pack(&mut self, id: String, bytes: &[u8]) -> Result<Vec<ShaderParamMeta>> {
         self.clear_gpu_error();
+        // Already the active pack — nothing to compile (the JS pre-check
+        // normally lands here; a racing double-load can too).
+        if let Some(active) = self.chain.as_ref() {
+            if active.id == id {
+                return Ok(active.params_meta.clone());
+            }
+        }
+        // Cache hit: swap the previously active pack back in (kept for
+        // instant switches) and return — no decode, no compile.
+        if let Some(cached) = self.shader_cache.remove(&id) {
+            if let Some(prev) = self.chain.take() {
+                self.shader_cache.insert(prev.id.clone(), prev);
+            }
+            let meta = cached.params_meta.clone();
+            self.chain = Some(cached);
+            return Ok(meta);
+        }
         let pack: ShaderPresetPack =
             rmp_serde::from_slice(bytes).map_err(|e| anyhow!("decode {id}.wgsl.slangpkg: {e}"))?;
         let (defaults, params_meta) = extract_pack_params(&pack, &id);
@@ -1852,6 +1879,13 @@ impl WebEngine {
             }
         });
 
+        // Keep the pack we're replacing in the cache so switching back to
+        // it later is an instant swap, not another multi-second compile.
+        if let Some(prev) = self.chain.take() {
+            if prev.id != id {
+                self.shader_cache.insert(prev.id.clone(), prev);
+            }
+        }
         self.chain = Some(LoadedChain { id, chain, defaults, params_meta: params_meta.clone() });
         Ok(params_meta)
     }
