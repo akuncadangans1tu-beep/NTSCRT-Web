@@ -563,6 +563,9 @@ struct VcrU {
     doc_step: f32,
     nc_clip: f32,
     nc_step: f32,
+    // Rainbow noise (rainbow.rs): Intensity, and seconds since it began.
+    old_amount: f32,
+    old_time: f32,
 }
 
 impl VcrU {
@@ -648,6 +651,8 @@ impl VcrU {
             doc_step: read_f32(b, 81),
             nc_clip: read_f32(b, 82),
             nc_step: read_f32(b, 83),
+            old_amount: read_f32(b, 84),
+            old_time: read_f32(b, 85),
         }
     }
 }
@@ -902,6 +907,90 @@ fn tape_at(u: &VcrU, p: TPos) -> (f32, f32, f32) {
         }
     }
     (lift, film, outp.max(0.0))
+}
+
+// ---- rainbow noise: the recordings that were there before ----
+// vcr.wgsl's `oldBand` (1:1): band `k`'s color at the old timing `tx` (µs),
+// `v` of the way down the picture. As Intensity (U.oldAmount) rises more of
+// the old recordings are there; `t` (U.oldTime) is seconds since the
+// recording with rainbow noise started.
+const OLD_BANDS: u32 = 8;
+fn old_band(k: u32, tx: f32, v: f32, u: &VcrU) -> [f32; 4] {
+    let s = u.seed ^ 0x0052_414e;
+    let key = 300 + 16 * k;
+    let amt = u.old_amount;
+    let t = u.old_time;
+    let mut start = BURST_S;
+    let mut width = BURST_E - BURST_S;
+    let mut off = 0.0;
+    let mut soft = 0.0;
+    let mut gate = 0.0;
+    let mut c = [BURST_DIR[0] * u.burst_amp, BURST_DIR[1] * u.burst_amp];
+    if k == 0 {
+        gate = (amt / 0.08).clamp(0.0, 1.0);
+    } else if k < 4 {
+        gate = ((amt - (0.2 + 0.25 * (k - 1) as f32)) / 0.12).clamp(0.0, 1.0);
+        if gate <= 0.0 {
+            return [0.0; 4];
+        }
+        gate *= 0.35 + 0.45 * tuni(s, key, 0, 0);
+        let tw = t * 0.35;
+        let ti = tw.floor() as i32;
+        off = u.line_us * tuni(s, key + 1, 0, 0)
+            + t * 90.0 * (tuni(s, key + 2, 0, 0) - 0.5)
+            + 8.0 * (2.0 * noise1(s, key + 3, ti, tw - ti as f32) - 1.0);
+    } else {
+        let wide = k >= 6;
+        let mut th = 0.35;
+        if k == 5 {
+            th = 0.6;
+        }
+        if k == 6 {
+            th = 0.78;
+        }
+        if k == 7 {
+            th = 0.9;
+        }
+        gate = ((amt - th) / 0.12).clamp(0.0, 1.0);
+        if gate <= 0.0 {
+            return [0.0; 4];
+        }
+        let te = t / (1.5 + 3.5 * tuni(s, key, 0, 0)) + tuni(s, key + 1, 0, 0);
+        let e = te.floor() as i32;
+        width = if wide {
+            9.0 + 11.0 * tuni(s, key + 2, e, 0)
+        } else {
+            3.5 + 4.5 * tuni(s, key + 2, e, 0)
+        };
+        let tw = t * 0.5;
+        let ti = tw.floor() as i32;
+        let y1 = v * 3.0;
+        let y2 = v * 9.0;
+        let y3 = v * 2.5;
+        let i1 = y1.floor() as i32;
+        let i2 = y2.floor() as i32;
+        let i3 = y3.floor() as i32;
+        let wob = (2.0 * noise1(s, key + 5, i1 + e * 37, y1 - i1 as f32) - 1.0)
+            + 0.5 * (2.0 * noise1(s, key + 6, i2 + e * 53, y2 - i2 as f32) - 1.0);
+        start = ACT_S
+            + (ACT_L - width) * tuni(s, key + 3, e, 0)
+            + (if wide { 3.0 } else { 1.5 }) * (2.0 * noise1(s, key + 4, ti, tw - ti as f32) - 1.0)
+            + (if wide { 2.5 } else { 1.0 }) * wob;
+        gate *= sstep(0.3, 0.5, noise1(s, key + 7, i3 + e * 71, y3 - i3 as f32));
+        let ph = 6.2831853 * tuni(s, key + 8, e, 0);
+        let amp = (1.1 + 0.7 * tuni(s, key + 9, e, 0)) * u.burst_amp;
+        c = [amp * ph.cos(), amp * ph.sin()];
+        soft = 0.6;
+    }
+    let w = (tx + off) / u.line_us;
+    let wl = w.floor();
+    let uo = (w - wl) * u.line_us;
+    let mut inside = if uo >= start && uo < start + width { 1.0 } else { 0.0 };
+    if soft > 0.0 {
+        inside = sstep(start - soft, start + soft, uo)
+            * (1.0 - sstep(start + width - soft, start + width + soft, uo));
+    }
+    [c[0] * (gate * inside), c[1] * (gate * inside), uo, wl]
 }
 
 fn vcr_pass(
@@ -1169,6 +1258,23 @@ fn vcr_pass(
                 let c2 = iq[s];
                 let under = u.chroma_level * (c2[0] * cs[0] - c2[1] * cs[1]);
                 acc += gf[k3] * rf[s] + gc[k3] * under;
+            }
+            // Rainbow noise: what is left of the recordings before this one
+            // (vcr.wgsl's old block — the same carrier at their own timing).
+            let old_level = lines[y].old_level;
+            if old_level > 0.0 {
+                let tx = (gx as f32 + 0.5) * u.dt + lines[y].old_shift;
+                let v = y as f32 / u.rows as f32;
+                let mut sum = 0.0_f32;
+                for kb in 0..OLD_BANDS {
+                    let b = old_band(kb, tx, v, &u);
+                    if b[0] != 0.0 || b[1] != 0.0 {
+                        let ao = u.cu_step * b[2] / u.dt;
+                        let cs = quarter(ao.cos(), ao.sin(), own * (y as i32 + b[3] as i32));
+                        sum += b[0] * cs[0] - b[1] * cs[1];
+                    }
+                }
+                acc += (gc[0] + gc[1] + gc[2]) * old_level * u.chroma_level * sum;
             }
             mag[out_row + gx] = [acc, a[0]];
         }
@@ -1687,8 +1793,8 @@ fn signal_at(u: &GlitchU, pic: &[[f32; 3]], line: i32, u_pos: f32) -> ([f32; 3],
 }
 
 const SIG_AFTER: i32 = 27;
-const SIG_LEFT: i32 = 75;
-const SIG_SPAN: usize = 103;
+const SIG_LEFT: i32 = 123;
+const SIG_SPAN: usize = 151;
 const SIG_CYCLE: i32 = 6;
 
 #[inline]

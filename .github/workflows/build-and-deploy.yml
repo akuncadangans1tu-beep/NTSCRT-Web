@@ -3,6 +3,8 @@ name: Build & Deploy NTSCRT Web (WASM + WebGPU)
 on:
   push:
     branches: [main]
+  pull_request:
+    branches: [main]
   workflow_dispatch:
     inputs:
       strict_shaders:
@@ -18,7 +20,9 @@ permissions:
   issues: write
 
 concurrency:
-  group: pages
+  # PR builds and main deploys never share a group: a bump PR's CI must not
+  # cancel a live deploy (and vice versa).
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -137,6 +141,8 @@ jobs:
           path: site
 
   deploy:
+    # PRs build for CI only — only pushes to main deploy the site.
+    if: github.event_name != 'pull_request'
     needs: build
     runs-on: ubuntu-latest
     environment:

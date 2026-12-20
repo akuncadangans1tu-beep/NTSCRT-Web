@@ -16,7 +16,7 @@ Source (PNG / JPG / WebP  OR  MP4 / WebM / MOV Video)
   -> <canvas> / PNG Export / Offline WebCodecs Video Export (WebM VP9/VP8+Opus, MP4 H.264+AAC)
 ```
 
-All **51 official `presets/*.json`** and **7 CRT shader definitions** are fetched directly from the pinned upstream commit (`252d2c93c8fd9b032219638834dd107e0fa4283b`) during CI.
+All official `presets/*.json` (53 at the current pin) and **7 CRT shader definitions** are fetched directly from the pinned upstream commit (`9b505fe08a25013f849beb6a2b757548ef50f71d`) during CI.
 
 ---
 
@@ -50,7 +50,7 @@ git push -u origin main
   - MP4 / WebM / MOV video import with native HTML5 `<video>` decode, live playback with audio, coalesced frame preview (caps at 960px on WebGL2 CPU mode to keep older GPUs responsive), frame-by-frame stepping (`←` / `→`), timeline scrub, Loop / Mute, FPS selector, In/Out trim (`I` / `O` or `[` / `]`), and keyboard `Space` play/pause
   - Deterministic offline frame-by-frame **Export Video** via WebCodecs + vendored pure-ESM MIT muxers (`site/vendor/webm-muxer.mjs` & `site/vendor/mp4-muxer.mjs`): exact constant-FPS output (never drops frames even on slow CPU compatibility mode), progress + ETA + Cancel, optional original audio muxing (Opus in WebM / AAC in MP4), and automatic `MediaRecorder` real-time fallback if WebCodecs is unavailable. Output resolution is shaped solely by the **Aspect Ratio** setting — Source (original, native size), 16:9 / 4:3 / 1:1 / 9:16 / 21:9 presets, or a custom W:H ratio — composited as a letterbox (black bars, nothing cropped, never upscaled: the box is the smallest of that ratio containing the native render). Frames render in parallel across an export worker pool sized to the device — `min(CPU cores, memory tier)` where the tier is 1 worker on ≤2 GB RAM, 2 on ≤4 GB, and up to 6 beyond that — one NTSCRT session per worker on a private OffscreenCanvas, modeled on [ntsc-rs-web](https://github.com/ntsc-rs/ntsc-rs-web)'s effect-worker pool — with SIMD-enabled wasm (`+simd128`)
   - Real `finnmckenty/NTSCRT` math across every video frame (advancing `frame` and `glitch.time` per frame)
-  - All 51 official `presets/*.json` bundled in CI, interactive Original / Processed split comparison, lossless PNG / Frame PNG export, and real `ntsc-rs` JSON import/export
+  - All official `presets/*.json` bundled in CI, interactive Original / Processed split comparison, lossless PNG / Frame PNG export, and real `ntsc-rs` JSON import/export
   - Animated **GIF export** (vendored MIT `gifenc`; silent, with an honest size warning) alongside MP4/WebM
   - **Timeline keyframes** over video clips: whole-state snapshots (NTSC / Glitch / Digital / CRT params) at the playhead, interpolated with upstream `Timeline.swift` / `port/engine/src/timeline.rs` easing rules and applied to preview, WebCodecs exports, GIF, and the MediaRecorder fallback
   - **Screen Loop / Howlaround** multi-frame feedback (`wasm-crate/src/howl/`): upstream's 23 camera knobs, pose/screen geometry, and run-up plan, with the `howl.wgsl` camera + blur kernels ported to CPU (one path for WebGPU and WebGL2) and the TV ring fed through the same CRT chain every pass; `Screen Loop/` presets apply their camera settings
@@ -71,7 +71,7 @@ git push -u origin main
 
 ## What Changed From Upstream `NTSCRT`
 
-`scripts/prepare-upstream.py` pulls pinned upstream commit `252d2c93c8fd9b032219638834dd107e0fa4283b` cleanly in CI without committing vendor forks. Only minimal targeted patches are applied to upstream source for `wgpu 30` and `wasm32`:
+`scripts/prepare-upstream.py` pulls pinned upstream commit `9b505fe08a25013f849beb6a2b757548ef50f71d` cleanly in CI without committing vendor forks. Only minimal targeted patches are applied to upstream source for `wgpu 30` and `wasm32`:
 
 1. `port/engine/src/glitch/stage.rs`: `bind_group_layouts: &[&layout]` -> `bind_group_layouts: &[Some(&layout)]` for `wgpu 30`.
 2. `port/engine/src/glitch/stage.rs`: `#[cfg(not(target_arch = "wasm32"))]` guard around `std::thread::spawn` in `start_rerun` (plus explicit `result` type annotation) so glitch runs synchronously in the browser.
@@ -163,7 +163,7 @@ git push -u origin main
 
 Generated deployments copy `THIRD_PARTY_NOTICES.md`, `licenses/*`, and `librashader`'s `LICENSE.md` into `assets/licenses/`:
 
-- **`finnmckenty/NTSCRT`** (`252d2c93c8fd9b032219638834dd107e0fa4283b`) — MIT License
+- **`finnmckenty/NTSCRT`** (`9b505fe08a25013f849beb6a2b757548ef50f71d`) — MIT License
 - **`ntsc-rs`** (`valadaptive/ntsc-rs`) — MIT OR ISC OR Apache-2.0
 - **`librashader` (`v0.12.1`)** — MPL-2.0 OR GPL-3.0-only
 - **`libretro/slang-shaders`** — per-shader licenses (including GPL-2.0-or-later for `crt-royale`, GPL for `crt-aperture` & `crt-easymode`, MIT for `crt-hyllian`, public domain for `crtsim`)

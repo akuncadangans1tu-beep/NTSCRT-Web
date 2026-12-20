@@ -1,0 +1,91 @@
+name: Sync upstream NTSCRT release
+
+# Opens a bump PR automatically when finnmckenty/NTSCRT publishes a new
+# release. The PR's title/body carry the release notes link; the normal
+# Build & Deploy workflow runs on the PR (pull_request trigger), so a green
+# run means the new engine sources, patch anchors in
+# scripts/prepare-upstream.py, presets, and shader packs all still build.
+# Merging the PR ships the update; a red run means upstream moved a patch
+# anchor and needs a human fix first.
+
+on:
+  schedule:
+    - cron: "23 5 * * *" # daily; upstream releases rarely, this is cheap
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  bump:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Compare pin with the latest upstream release
+        id: check
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          OLD="$(grep -oE 'NTSCRT_SHA = "[0-9a-f]{40}"' scripts/prepare-upstream.py | grep -oE '[0-9a-f]{40}')"
+          TAG="$(gh api repos/finnmckenty/NTSCRT/releases/latest --jq .tag_name)"
+          # The commits endpoint resolves the tag (annotated or lightweight)
+          # to the commit it points at.
+          NEW="$(gh api "repos/finnmckenty/NTSCRT/commits/$TAG" --jq .sha)"
+          {
+            echo "old=$OLD"
+            echo "new=$NEW"
+            echo "tag=$TAG"
+          } >> "$GITHUB_OUTPUT"
+          if [ "$OLD" = "$NEW" ]; then
+            echo "up_to_date=true" >> "$GITHUB_OUTPUT"
+            echo "Pin already at $TAG ($NEW) — nothing to do."
+          else
+            echo "up_to_date=false" >> "$GITHUB_OUTPUT"
+            echo "New upstream release: $TAG — bumping $OLD -> $NEW"
+          fi
+
+      - name: Open bump PR
+        if: steps.check.outputs.up_to_date == 'false'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          OLD: ${{ steps.check.outputs.old }}
+          NEW: ${{ steps.check.outputs.new }}
+          TAG: ${{ steps.check.outputs.tag }}
+        run: |
+          set -euo pipefail
+          BRANCH="chore/upstream-$TAG"
+          OPEN="$(gh pr list --head "$BRANCH" --state open --json number --jq 'length')"
+          if [ "$OPEN" != "0" ]; then
+            echo "A PR for $TAG is already open — leaving it alone."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -b "$BRANCH"
+          # The pin string appears in scripts, README, meta.rs, pack-shaders,
+          # and index.html — replace it everywhere it is tracked.
+          git grep -l -F "$OLD" | xargs -r sed -i "s/$OLD/$NEW/g"
+          if git diff --quiet; then
+            echo "::error::Pin $OLD not found in any tracked file"
+            exit 1
+          fi
+          git add -A
+          git commit -m "chore: bump upstream NTSCRT to $TAG"
+          git push origin "$BRANCH"
+          gh pr create --head "$BRANCH" --base main \
+            --title "chore: sync upstream NTSCRT $TAG" \
+            --body "$(printf '%s\n' \
+              "Automated bump of the pinned finnmckenty/NTSCRT commit to **$TAG** (\`$NEW\`)." \
+              "" \
+              "Release notes: https://github.com/finnmckenty/NTSCRT/releases/tag/$TAG" \
+              "" \
+              "Build & Deploy CI runs on this PR. Check it before merging:" \
+              "- green = new engine sources, \`prepare-upstream.py\` patch anchors, presets, and shader packs all build" \
+              "- red = upstream moved a patch anchor; fix \`scripts/prepare-upstream.py\` on this branch, then merge" \
+              "" \
+              "_Opened automatically by the \`Sync upstream NTSCRT release\` workflow._")"

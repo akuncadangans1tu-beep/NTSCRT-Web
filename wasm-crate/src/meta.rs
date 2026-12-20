@@ -330,7 +330,7 @@ pub fn build_metadata() -> AppMetadata {
     let howl_defaults = HowlParam::default_values();
 
     AppMetadata {
-        ntscrt_sha: "252d2c93c8fd9b032219638834dd107e0fa4283b",
+        ntscrt_sha: "9b505fe08a25013f849beb6a2b757548ef50f71d",
         downscale_methods: DownscaleMethod::ALL
             .iter()
             .map(|m| ChoiceItem { id: m.raw().to_string(), label: m.display_name().to_string() })
