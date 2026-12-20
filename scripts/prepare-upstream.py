@@ -3,7 +3,7 @@
 minimal `upstream/web-engine` crate reusing NTSCRT's unmodified engine modules.
 
 Pins:
-- NTSCRT:      252d2c93c8fd9b032219638834dd107e0fa4283b (incl. Vendor submodules)
+- NTSCRT:      9b505fe08a25013f849beb6a2b757548ef50f71d (incl. Vendor submodules)
 - librashader: librashader-v0.12.1 (wgpu 30 + wasm32 wgsl_preset_pack)
 """
 
@@ -21,7 +21,7 @@ LIBRASHADER_DIR = UPSTREAM / "librashader"
 WEB_ENGINE_DIR = UPSTREAM / "web-engine"
 
 NTSCRT_REPO = "https://github.com/finnmckenty/NTSCRT.git"
-NTSCRT_SHA = "252d2c93c8fd9b032219638834dd107e0fa4283b"
+NTSCRT_SHA = "9b505fe08a25013f849beb6a2b757548ef50f71d"
 
 LIBRASHADER_REPO = "https://github.com/SnowflakePowered/librashader.git"
 LIBRASHADER_TAG = "librashader-v0.12.1"
@@ -38,6 +38,7 @@ ENGINE_FILES = [
     "glitch/deck.rs",
     "glitch/glitch.wgsl",
     "glitch/params.rs",
+    "glitch/rainbow.rs",
     "glitch/receiver.rs",
     "glitch/stage.rs",
     "glitch/tape.rs",
@@ -145,7 +146,7 @@ def patch_glitch_vcr(text: str) -> str:
     text = text.replace(old_map, new_map, 1)
 
     # 2) Expose `uniforms` so the WebGL2/CPU compatibility backend feeds the exact same
-    # 336-byte VcrU buffer to its 1:1 Rust port of vcr.wgsl without duplicating math.
+    # 352-byte VcrU buffer to its 1:1 Rust port of vcr.wgsl without duplicating math.
     old_uni = "\nfn uniforms("
     new_uni = "\npub fn uniforms("
     if old_uni not in text:
