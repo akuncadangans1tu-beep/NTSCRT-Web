@@ -3497,6 +3497,33 @@ function bindEvents() {
     e.target.value = "";
   });
 
+  // Paste an image from the clipboard (Ctrl/Cmd+V — or the phone keyboard's
+  // paste) straight in as the source, through the same loader as Open Media.
+  // Text-only pastes keep their default behavior (preset search and friends);
+  // when a text field is focused AND the clipboard carries both text and an
+  // image, the text wins so typing never loses its paste.
+  document.addEventListener("paste", (e) => {
+    const dt = e.clipboardData;
+    if (!dt) return;
+    let imageFile = null;
+    for (const item of dt.items || []) {
+      if (item.kind === "file" && item.type.startsWith("image/")) {
+        imageFile = item.getAsFile();
+        if (imageFile) break;
+      }
+    }
+    if (!imageFile) return;
+    const ae = document.activeElement;
+    let typing = false;
+    if (ae) {
+      if (ae.tagName === "TEXTAREA" || ae.isContentEditable) typing = true;
+      else if (ae.tagName === "INPUT" && /^(text|search|url|email|tel|password|number)$/i.test(ae.type || "text")) typing = true;
+    }
+    if (typing && dt.getData("text/plain")) return;
+    e.preventDefault();
+    loadImageFile(imageFile);
+  });
+
   $("btn-pattern").addEventListener("click", () => {
     state.sourcePatternIdx = (state.sourcePatternIdx + 1) % 2;
     loadSourcePattern(state.sourcePatternIdx);
