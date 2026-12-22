@@ -3,7 +3,7 @@
 minimal `upstream/web-engine` crate reusing NTSCRT's unmodified engine modules.
 
 Pins:
-- NTSCRT:      9b505fe08a25013f849beb6a2b757548ef50f71d (incl. Vendor submodules)
+- NTSCRT:      d9c751d798a16631bded850f4b94f5dcbe9d9777 (incl. Vendor submodules)
 - librashader: librashader-v0.12.1 (wgpu 30 + wasm32 wgsl_preset_pack)
 """
 
@@ -21,7 +21,7 @@ LIBRASHADER_DIR = UPSTREAM / "librashader"
 WEB_ENGINE_DIR = UPSTREAM / "web-engine"
 
 NTSCRT_REPO = "https://github.com/finnmckenty/NTSCRT.git"
-NTSCRT_SHA = "9b505fe08a25013f849beb6a2b757548ef50f71d"
+NTSCRT_SHA = "d9c751d798a16631bded850f4b94f5dcbe9d9777"
 
 LIBRASHADER_REPO = "https://github.com/SnowflakePowered/librashader.git"
 LIBRASHADER_TAG = "librashader-v0.12.1"
