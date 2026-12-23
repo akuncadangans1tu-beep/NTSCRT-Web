@@ -16,7 +16,7 @@ Source (PNG / JPG / WebP  OR  MP4 / WebM / MOV Video)
   -> <canvas> / PNG Export / Offline WebCodecs Video Export (WebM VP9/VP8+Opus, MP4 H.264+AAC)
 ```
 
-All official `presets/*.json` (53 at the current pin) and **7 CRT shader definitions** are fetched directly from the pinned upstream commit (`9b505fe08a25013f849beb6a2b757548ef50f71d`) during CI.
+All official `presets/*.json` (53 at the current pin) and **7 CRT shader definitions** are fetched directly from the pinned upstream commit (`ff5807348e5e19593d828d6096fbdc77bb012fa8`) during CI.
 
 ---
 
@@ -71,7 +71,7 @@ git push -u origin main
 
 ## What Changed From Upstream `NTSCRT`
 
-`scripts/prepare-upstream.py` pulls pinned upstream commit `9b505fe08a25013f849beb6a2b757548ef50f71d` cleanly in CI without committing vendor forks. Only minimal targeted patches are applied to upstream source for `wgpu 30` and `wasm32`:
+`scripts/prepare-upstream.py` pulls pinned upstream commit `ff5807348e5e19593d828d6096fbdc77bb012fa8` cleanly in CI without committing vendor forks. Only minimal targeted patches are applied to upstream source for `wgpu 30` and `wasm32`:
 
 1. `port/engine/src/glitch/stage.rs`: `bind_group_layouts: &[&layout]` -> `bind_group_layouts: &[Some(&layout)]` for `wgpu 30`.
 2. `port/engine/src/glitch/stage.rs`: `#[cfg(not(target_arch = "wasm32"))]` guard around `std::thread::spawn` in `start_rerun` (plus explicit `result` type annotation) so glitch runs synchronously in the browser.
@@ -163,7 +163,7 @@ git push -u origin main
 
 Generated deployments copy `THIRD_PARTY_NOTICES.md`, `licenses/*`, and `librashader`'s `LICENSE.md` into `assets/licenses/`:
 
-- **`finnmckenty/NTSCRT`** (`9b505fe08a25013f849beb6a2b757548ef50f71d`) — MIT License
+- **`finnmckenty/NTSCRT`** (`ff5807348e5e19593d828d6096fbdc77bb012fa8`) — MIT License
 - **`ntsc-rs`** (`valadaptive/ntsc-rs`) — MIT OR ISC OR Apache-2.0
 - **`librashader` (`v0.12.1`)** — MPL-2.0 OR GPL-3.0-only
 - **`libretro/slang-shaders`** — per-shader licenses (including GPL-2.0-or-later for `crt-royale`, GPL for `crt-aperture` & `crt-easymode`, MIT for `crt-hyllian`, public domain for `crtsim`)
