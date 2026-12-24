@@ -67,7 +67,7 @@ def bundle_presets() -> None:
     # Keep Looks first, then Screen Loop, sorted alphabetically inside each group.
     entries.sort(key=lambda e: (0 if e["category"] == "Looks" else 1, e["category"].lower(), e["name"].lower()))
     index = {
-        "ntscrt_sha": "9b505fe08a25013f849beb6a2b757548ef50f71d",
+        "ntscrt_sha": "88298f4e6f5cad42d21736176cdf2dd7b07bae41",
         "count": len(entries),
         "presets": entries,
     }
