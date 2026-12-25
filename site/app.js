@@ -115,6 +115,17 @@ const state = {
       return "auto";
     }
   })(),
+  // Preview quality mirrors the Android app's fast-preview control. Auto
+  // keeps the adaptive low-end policy; Fast caps CPU stages aggressively;
+  // Full opts out of preview caps. Exports always remain full quality.
+  previewQuality: (() => {
+    try {
+      const v = localStorage.getItem("ntscrt-preview-quality-v1");
+      return ["auto", "fast", "full"].includes(v) ? v : "auto";
+    } catch {
+      return "auto";
+    }
+  })(),
   // Auto-mode present health: last probe result, consecutive-miss counter,
   // and a one-shot "try the GPU canvas again" request (armed on focus when
   // running on the mirror).
@@ -125,9 +136,8 @@ const state = {
   // force a layout read (clientWidth) every frame.
   _stageDirty: true,
   // Interactive CPU-stage preview cap: true while an NTSC/Digital slider
-  // is held (payload asks the engine for a 640px stage input), and
-  // _stageCapUsed remembers that a capped render actually went out so the
-  // pointer-up settle re-render is only paid when it is needed.
+  // is held (payload asks for a 640px input unless Fast preview is active),
+  // and _stageCapUsed tracks whether a capped render actually went out.
   stageDragging: false,
   _stageCapUsed: false,
   _renderPending: false,
@@ -143,8 +153,8 @@ const state = {
   _workerRenderOk: false,
   _workerFallbackTried: false,
   // ANY slider drag drops the canvas DPR (quarter pixels for CRT, blit,
-  // present, and mirror readback); stageDragging additionally arms the
-  // 640px CPU-stage cap for NTSC/Digital sliders.
+  // present, and mirror readback); stageDragging additionally arms a
+  // CPU-stage cap for NTSC/Digital sliders (unless Fast is stricter).
   sliderDragging: false,
   _dprUsed: false,
 };
@@ -370,16 +380,27 @@ function lowEndPreviewDevice() {
   return (memory > 0 && memory <= 4) || (cores > 0 && cores <= 4);
 }
 
+function previewQualityLabel() {
+  return state.previewQuality[0].toUpperCase() + state.previewQuality.slice(1);
+}
+
+function updatePreviewQualityButton() {
+  const btn = $("btn-preview-quality");
+  if (!btn) return;
+  btn.textContent = `Preview: ${previewQualityLabel()}`;
+  btn.setAttribute("aria-label", `Preview quality: ${previewQualityLabel()}`);
+  btn.title = "Cycle Auto → Fast → Full. This changes preview quality only; exports stay full quality.";
+}
+
 function syncCanvasSize() {
   if (!state.session) return;
   const stage = $("canvas-stage");
   const canvas = $("ntscrt-canvas");
   // While ANY slider is dragged, drop the DPR multiplier: the CRT pass,
   // blit, present, and mirror readback then run at a quarter of the
-  // pixels — the dominant per-drag cost on weak GPUs. The pointer-up
-  // settle render restores full sharpness together with the full-quality
-  // CPU stage (NTSC/Digital drags).
-  const dprLimit = state.sliderDragging || lowEndPreviewDevice() ? 1 : 2;
+  // pixels — the dominant per-drag cost on weak GPUs. Releasing the slider
+  // restores the selected preview-quality DPR.
+  const dprLimit = state.sliderDragging || state.previewQuality === "fast" || (state.previewQuality === "auto" && lowEndPreviewDevice()) ? 1 : 2;
   const dpr = Math.min(window.devicePixelRatio || 1, dprLimit);
   const w = Math.max(1, Math.round(stage.clientWidth * dpr));
   const h = Math.max(1, Math.round(stage.clientHeight * dpr));
@@ -593,7 +614,15 @@ function buildRenderPayload() {
     // webcam while the Digital stage is on (liveStageCapActive). Exports
     // ignore all of this (state.exporting guard + engine-side
     // want_cpu_out guard).
-    stage_cap: state.stageDragging ? 640 : liveStageCapActive() || lowEndPreviewDevice() ? 480 : 0,
+    stage_cap: state.previewQuality === "fast"
+      ? 320
+      : state.stageDragging
+        ? 640
+        : state.previewQuality === "full"
+          ? 0
+          : liveStageCapActive() || lowEndPreviewDevice()
+            ? 480
+            : 0,
   };
   // A pack that hasn't landed yet (background load) renders this frame
   // WITHOUT CRT instead of blocking the preview — the engine skips the
@@ -616,8 +645,9 @@ function buildRenderPayload() {
 // Those two stages run at source resolution inside the render, so on weak
 // devices every slider tick costs the full YIQ/codec pass and the preview
 // lags behind the handle. While such a slider is held, the payload asks the
-// engine for a 640px stage input (see buildRenderPayload); on pointer-up one
-// full-quality render settles back. Sliders that only touch the prepared
+// engine for a 640px stage input (Fast mode keeps its stricter 320px cap); on
+// pointer-up one render settles back to the selected preview quality. Sliders
+// that only touch the prepared
 // cache (Glitch/Shader) are deliberately not tagged — a cap there would
 // just thrash their cache entry.
 const CPU_STAGE_SLIDER = 'input[type="range"][data-stage="cpu"]';
@@ -3538,6 +3568,20 @@ function bindEvents() {
   $("btn-pattern").addEventListener("click", () => {
     state.sourcePatternIdx = (state.sourcePatternIdx + 1) % 2;
     loadSourcePattern(state.sourcePatternIdx);
+  });
+
+  updatePreviewQualityButton();
+  $("btn-preview-quality").addEventListener("click", () => {
+    state.previewQuality =
+      state.previewQuality === "auto" ? "fast" : state.previewQuality === "fast" ? "full" : "auto";
+    try {
+      localStorage.setItem("ntscrt-preview-quality-v1", state.previewQuality);
+    } catch {
+      /* private mode — session-only */
+    }
+    updatePreviewQualityButton();
+    state._stageDirty = true;
+    scheduleRender();
   });
 
   $("btn-webcam").addEventListener("click", () => {
