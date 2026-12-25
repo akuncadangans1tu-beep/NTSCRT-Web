@@ -360,6 +360,16 @@ function updatePipelineStrip(stats) {
   }
 }
 
+// Older Android phones (e.g. 2–4 GB / 4-core devices) often have a capable
+// native APK but struggle with a full-resolution browser preview. Keep the
+// interactive canvas and CPU stages deliberately modest on those devices;
+// exports still use the original full-quality configuration.
+function lowEndPreviewDevice() {
+  const memory = Number(navigator.deviceMemory || 0);
+  const cores = Number(navigator.hardwareConcurrency || 0);
+  return (memory > 0 && memory <= 4) || (cores > 0 && cores <= 4);
+}
+
 function syncCanvasSize() {
   if (!state.session) return;
   const stage = $("canvas-stage");
@@ -369,7 +379,8 @@ function syncCanvasSize() {
   // pixels — the dominant per-drag cost on weak GPUs. The pointer-up
   // settle render restores full sharpness together with the full-quality
   // CPU stage (NTSC/Digital drags).
-  const dpr = Math.min(window.devicePixelRatio || 1, state.sliderDragging ? 1 : 2);
+  const dprLimit = state.sliderDragging || lowEndPreviewDevice() ? 1 : 2;
+  const dpr = Math.min(window.devicePixelRatio || 1, dprLimit);
   const w = Math.max(1, Math.round(stage.clientWidth * dpr));
   const h = Math.max(1, Math.round(stage.clientHeight * dpr));
   if (canvas.width !== w || canvas.height !== h) {
@@ -582,7 +593,7 @@ function buildRenderPayload() {
     // webcam while the Digital stage is on (liveStageCapActive). Exports
     // ignore all of this (state.exporting guard + engine-side
     // want_cpu_out guard).
-    stage_cap: state.stageDragging ? 640 : liveStageCapActive() ? 480 : 0,
+    stage_cap: state.stageDragging ? 640 : liveStageCapActive() || lowEndPreviewDevice() ? 480 : 0,
   };
   // A pack that hasn't landed yet (background load) renders this frame
   // WITHOUT CRT instead of blocking the preview — the engine skips the
