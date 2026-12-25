@@ -24,6 +24,7 @@
         <label class="btn" for="file-input">Open Media</label>
         <input id="file-input" type="file" accept="image/png,image/jpeg,image/webp,video/mp4,video/webm,video/quicktime,video/*" hidden />
         <button id="btn-pattern" class="btn btn-ghost" type="button" title="Cycle built-in SMPTE / color ramp calibration patterns">Test Pattern</button>
+        <button id="btn-preview-quality" class="btn btn-ghost" type="button" title="Preview quality affects only the live preview, never exports">Preview: Auto</button>
         <button id="btn-webcam" class="btn btn-ghost" type="button" aria-pressed="false" title="Use the device camera as a live source through the full NTSCRT pipeline">Webcam</button>
         <button id="btn-compare" class="btn btn-ghost" type="button" aria-pressed="false" title="Toggle interactive Original / Processed split">Compare</button>
         <div class="export-group">
@@ -252,6 +253,7 @@
       <h3>Stage 2 Scope Notes</h3>
       <ul class="notes-list">
         <li>Supports PNG, JPEG, and WebP still images with lossless PNG export — via Open Media, drag &amp; drop, or clipboard paste (<kbd>Ctrl</kbd>/<kbd>⌘</kbd>+<kbd>V</kbd>).</li>
+        <li>Preview quality cycles Auto → Fast → Full. Fast trades preview detail for responsiveness; exports remain full quality.</li>
         <li>Supports MP4/WebM/MOV video import, live playback with audio, frame-stepping, In/Out trim, and offline frame-by-frame WebM/MP4 export via WebCodecs (with MediaRecorder fallback if WebCodecs is unavailable).</li>
         <li>Timeline keyframes and the multi-frame Screen Loop (Howlaround) feedback pass remain future scope. Presets inside <code>Screen Loop/</code> still apply their Downscale, NTSC, VCR, Glitch, and CRT shader settings cleanly.</li>
       </ul>
