@@ -367,7 +367,8 @@ function updatePipelineStrip(stats) {
         : stats.mode === "webgpu-software"
           ? "WebGPU SW"
           : "WebGPU";
-    const perfText = `${modeTag} · CPU ${stats.cpu_ms}ms · ${stats.renders} renders`;
+    const wallText = Number.isFinite(state._lastRenderWallMs) ? ` · wall ${state._lastRenderWallMs.toFixed(1)}ms` : "";
+    const perfText = `${modeTag} · CPU ${stats.cpu_ms}ms${wallText} · ${stats.renders} renders`;
     if (state._lastPerfText !== perfText) {
       state._lastPerfText = perfText;
       $("stat-perf").textContent = perfText;
@@ -804,6 +805,7 @@ async function renderNow(opts = {}) {
     state._gpuRetry = false;
     let json;
     try {
+      const renderStartedAt = performance.now();
       const renderP = useMirror ? renderMirrorFrame(payload) : state.session.render(payload);
       // A worker render that never answers would wedge renderNowBusy and
       // freeze every later input — time out and recover (catch below). The
@@ -812,6 +814,7 @@ async function renderNow(opts = {}) {
       // for 30 s; once a frame has succeeded the budget opens back up.
       const renderTimeoutMs = state._workerRenderOk ? 30000 : 12000;
       json = state.workerMode ? await withTimeout(renderP, renderTimeoutMs, "preview render") : await renderP;
+      state._lastRenderWallMs = performance.now() - renderStartedAt;
     } catch (err) {
       if (attemptGpu) {
         // The GPU attempt failed outright (e.g. dead swapchain) — stay on
