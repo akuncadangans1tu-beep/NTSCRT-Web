@@ -300,6 +300,8 @@ function setLoading(visible, text = "") {
   if (text) $("loading-text").textContent = text;
 }
 
+let lastTabDotsSignature = null;
+
 function updateTabDots() {
   const c = state.config;
   if (!c) return;
@@ -315,6 +317,9 @@ function updateTabDots() {
     howl: Boolean(c.howl?.enabled),
     timeline: Boolean(c.timeline?.enabled && c.timeline.keys?.length),
   };
+  const signature = Object.entries(enabledMap).map(([key, on]) => `${key}:${on ? 1 : 0}`).join("|");
+  if (signature === lastTabDotsSignature) return;
+  lastTabDotsSignature = signature;
   document.querySelectorAll(".tab-btn").forEach((btn) => {
     const key = btn.dataset.tab;
     btn.classList.toggle("enabled", Boolean(enabledMap[key]));
