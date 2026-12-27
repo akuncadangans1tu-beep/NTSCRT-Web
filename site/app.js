@@ -115,9 +115,9 @@ const state = {
       return "auto";
     }
   })(),
-  // Preview quality mirrors the Android app's fast-preview control. Auto
-  // keeps the adaptive low-end policy; Fast caps CPU stages aggressively;
-  // Full opts out of preview caps. Exports always remain full quality.
+  // Preview quality is separate from export quality. Auto adapts to measured
+  // render latency; Fast caps CPU stages aggressively; Full disables the
+  // persistent preview caps. Exports always remain full quality.
   previewQuality: (() => {
     try {
       const v = localStorage.getItem("ntscrt-preview-quality-v1");
@@ -126,6 +126,9 @@ const state = {
       return "auto";
     }
   })(),
+  _autoPreviewTier: 0,
+  _autoPreviewSlowCount: 0,
+  _autoPreviewFastCount: 0,
   // Auto-mode present health: last probe result, consecutive-miss counter,
   // and a one-shot "try the GPU canvas again" request (armed on focus when
   // running on the mirror).
@@ -376,18 +379,46 @@ function updatePipelineStrip(stats) {
   }
 }
 
-// Older Android phones (e.g. 2–4 GB / 4-core devices) often have a capable
-// native APK but struggle with a full-resolution browser preview. Keep the
-// interactive canvas and CPU stages deliberately modest on those devices;
-// exports still use the original full-quality configuration.
-function lowEndPreviewDevice() {
-  const memory = Number(navigator.deviceMemory || 0);
-  const cores = Number(navigator.hardwareConcurrency || 0);
-  return (memory > 0 && memory <= 4) || (cores > 0 && cores <= 4);
+function previewQualityLabel() {
+  if (state.previewQuality === "auto" && state._autoPreviewTier > 0) {
+    return `Auto · ${state._autoPreviewTier === 1 ? "Balanced" : "Fast"}`;
+  }
+  return state.previewQuality[0].toUpperCase() + state.previewQuality.slice(1);
 }
 
-function previewQualityLabel() {
-  return state.previewQuality[0].toUpperCase() + state.previewQuality.slice(1);
+// Auto quality responds to measured render latency rather than hardware
+// labels. It lowers preview work after sustained slow frames and restores
+// detail only after a longer run of fast frames to avoid quality oscillation.
+function observeAutoPreviewLatency(renderMs) {
+  if (state.previewQuality !== "auto" || state.exporting || !Number.isFinite(renderMs)) return;
+  const previousTier = state._autoPreviewTier;
+  if (renderMs >= 100) {
+    state._autoPreviewTier = 2;
+    state._autoPreviewSlowCount = 0;
+    state._autoPreviewFastCount = 0;
+  } else if (renderMs >= 55) {
+    state._autoPreviewSlowCount += 1;
+    state._autoPreviewFastCount = 0;
+    if (state._autoPreviewSlowCount >= 3) {
+      state._autoPreviewTier = Math.min(2, state._autoPreviewTier + 1);
+      state._autoPreviewSlowCount = 0;
+    }
+  } else if (renderMs < 35) {
+    state._autoPreviewSlowCount = 0;
+    state._autoPreviewFastCount += 1;
+    if (state._autoPreviewFastCount >= 60) {
+      state._autoPreviewTier = Math.max(0, state._autoPreviewTier - 1);
+      state._autoPreviewFastCount = 0;
+    }
+  } else {
+    state._autoPreviewSlowCount = 0;
+    state._autoPreviewFastCount = 0;
+  }
+  if (state._autoPreviewTier !== previousTier) {
+    state._stageDirty = true;
+    state._renderPending = true;
+    updatePreviewQualityButton();
+  }
 }
 
 function updatePreviewQualityButton() {
@@ -395,7 +426,7 @@ function updatePreviewQualityButton() {
   if (!btn) return;
   btn.textContent = `Preview: ${previewQualityLabel()}`;
   btn.setAttribute("aria-label", `Preview quality: ${previewQualityLabel()}`);
-  btn.title = "Cycle Auto → Fast → Full. This changes preview quality only; exports stay full quality.";
+  btn.title = "Cycle Auto → Fast → Full. Auto adapts preview detail to measured render time; exports stay full quality.";
 }
 
 function syncCanvasSize() {
@@ -406,7 +437,7 @@ function syncCanvasSize() {
   // blit, present, and mirror readback then run at a quarter of the
   // pixels — the dominant per-drag cost on weak GPUs. Releasing the slider
   // restores the selected preview-quality DPR.
-  const dprLimit = state.sliderDragging || state.previewQuality === "fast" || (state.previewQuality === "auto" && lowEndPreviewDevice()) ? 1 : 2;
+  const dprLimit = state.sliderDragging || state.previewQuality === "fast" || (state.previewQuality === "auto" && state._autoPreviewTier > 0) ? 1 : 2;
   const dpr = Math.min(window.devicePixelRatio || 1, dprLimit);
   const w = Math.max(1, Math.round(stage.clientWidth * dpr));
   const h = Math.max(1, Math.round(stage.clientHeight * dpr));
@@ -612,23 +643,20 @@ function buildRenderPayload() {
   const cfg = {
     ...state.config,
     compare_split: state.compareEnabled ? state.compareSplit : -1,
-    // Interactive CPU-stage cap: Crop→Digital→NTSC runs on a 640px input
-    // so each tick costs a small fraction of a full-resolution pass (up
-    // to 1920px). Held while an NTSC/Digital slider is dragged (the
-    // settle render on pointer-up restores full quality), and — because
-    // live frames can't wait — for every frame of a playing video or the
-    // webcam while the Digital stage is on (liveStageCapActive). Exports
-    // ignore all of this (state.exporting guard + engine-side
-    // want_cpu_out guard).
-    stage_cap: state.previewQuality === "fast"
-      ? 320
-      : state.stageDragging
-        ? 640
-        : state.previewQuality === "full"
-          ? 0
-          : liveStageCapActive() || lowEndPreviewDevice()
-            ? 480
-            : 0,
+    // Interactive CPU-stage cap: Crop→Digital→NTSC may run at 640/480/320px
+    // during slider drags, live video, or when Auto detects slow renders.
+    // Export rendering ignores this (engine-side want_cpu_out guard).
+    stage_cap: (() => {
+      const caps = [];
+      if (state.stageDragging) caps.push(640);
+      if (liveStageCapActive()) caps.push(480);
+      if (state.previewQuality === "fast" || (state.previewQuality === "auto" && state._autoPreviewTier >= 2)) {
+        caps.push(320);
+      } else if (state.previewQuality === "auto" && state._autoPreviewTier === 1) {
+        caps.push(480);
+      }
+      return caps.length ? Math.min(...caps) : 0;
+    })(),
   };
   // A pack that hasn't landed yet (background load) renders this frame
   // WITHOUT CRT instead of blocking the preview — the engine skips the
@@ -826,6 +854,7 @@ async function renderNow(opts = {}) {
     }
     await updateChromaMeter();
     const stats = JSON.parse(json);
+    observeAutoPreviewLatency(state._lastRenderWallMs);
     state.croppedSize = { width: stats.cropped_width, height: stats.cropped_height };
     if (state.workerMode) state._workerRenderOk = true; // worker proved itself
     clearError();
@@ -3582,6 +3611,9 @@ function bindEvents() {
   $("btn-preview-quality").addEventListener("click", () => {
     state.previewQuality =
       state.previewQuality === "auto" ? "fast" : state.previewQuality === "fast" ? "full" : "auto";
+    state._autoPreviewTier = 0;
+    state._autoPreviewSlowCount = 0;
+    state._autoPreviewFastCount = 0;
     try {
       localStorage.setItem("ntscrt-preview-quality-v1", state.previewQuality);
     } catch {
