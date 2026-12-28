@@ -88,7 +88,7 @@ for line in Path(sys.argv[1]).read_text(encoding="utf-8").splitlines():
     rows.append(entry)
 
 manifest = {
-    "ntscrt_sha": "9b505fe08a25013f849beb6a2b757548ef50f71d",
+    "ntscrt_sha": "6dd68ebc21c7e1a29e5c42171e639fc4daa3d9b0",
     "librashader_tag": "librashader-v0.12.1",
     "format": "msgpack-wgsl-slangpkg",
     "shaders": rows,
